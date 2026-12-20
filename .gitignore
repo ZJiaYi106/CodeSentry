@@ -38,3 +38,6 @@ htmlcov/
 
 # Workspace (mounted at runtime)
 /workspace/
+
+# Private web account data
+.codesentry/

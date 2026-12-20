@@ -1,117 +1,74 @@
-import React from "react";
-import { useSSE } from "./hooks/useSSE";
-import TaskInput from "./components/TaskInput";
-import PlanView from "./components/PlanView";
-import Timeline from "./components/Timeline";
-import ToolCallCard from "./components/ToolCallCard";
-import ApprovalCard from "./components/ApprovalCard";
-import FinalSummary from "./components/FinalSummary";
-import FollowUpInput from "./components/FollowUpInput";
+import { useCallback, useEffect, useState } from "react";
+import type { Account } from "./types";
+import { ApiError, errorText, identify, request } from "./lib/api";
+import { Busy } from "./components/UI";
+import Auth from "./components/Auth";
+import Workspace from "./components/Workspace";
 import "./App.css";
 
-const App: React.FC = () => {
-  const {
-    events,
-    plan,
-    toolCalls,
-    approvals,
-    summary,
-    error,
-    connected,
-    running,
-    startTask,
-    resolveApproval,
-  } = useSSE();
+function announce() {
+  // Only a change notification is shared. Each tab checks its own HttpOnly session.
+  if (typeof BroadcastChannel === "undefined") return;
+  const channel = new BroadcastChannel("codesentry-auth");
+  channel.postMessage("changed");
+  channel.close();
+}
 
-  const [taskId, setTaskId] = React.useState<string | null>(null);
-  const [hasStarted, setHasStarted] = React.useState(false);
-  const [lastWorkspace, setLastWorkspace] = React.useState("/workspace");
-  const [followupQuestion, setFollowupQuestion] = React.useState<string | null>(null);
-
-  const handleStartTask = async (task: string, workspace: string, followupOf?: string) => {
-    setHasStarted(true);
-    setLastWorkspace(workspace);
-    setFollowupQuestion(followupOf ? task : null);
-    const tid = await startTask(task, workspace, followupOf);
-    setTaskId(tid);
-  };
-
-  const handleResolveApproval = (approvalId: string, action: "approve" | "reject") => {
-    if (taskId) {
-      resolveApproval(taskId, approvalId, action);
-    }
-  };
-
-  // Only the `running` flag from useSSE reflects the actual task lifecycle
-  // (set true on submit, false on "done"/stream end/timeout). Deriving
-  // "running" from connected/events makes it sticky — events stay populated
-  // after the task ends, which would disable inputs forever.
-  const isRunning = running;
-  const showResults = hasStarted || isRunning;
-
-  return (
-    <div className="app">
-      <header className="app-header">
-        <h1>
-          <span className="logo">&lt;/&gt;</span> CodeSentry
-        </h1>
-        <span className={`status-badge ${connected ? "connected" : ""}`}>
-          {connected ? "● 运行中" : "○ 空闲"}
-        </span>
-      </header>
-
-      {/* Hero input — transitions from centered to inside left panel */}
-      <div className={`app-hero ${showResults ? "hero-compact" : "hero-full"}`}>
-        <div className={`hero-content ${showResults ? "hero-content-hide" : "hero-content-show"}`}>
-          <h2 className="hero-title">你想让 AI 帮你做什么？</h2>
-          <p className="hero-sub">
-            描述你的任务 — AI 智能体将自动探索代码、制定计划并执行。
-          </p>
-          <TaskInput onSubmit={handleStartTask} disabled={isRunning} />
-        </div>
-      </div>
-
-      {/* Results — left: input+report, right: timeline */}
-      <div className={`app-results ${showResults ? "results-visible" : "results-hidden"}`}>
-        <main className="app-main">
-          <section className="left-panel">
-            {/* Compact input sits at top of left panel */}
-            <div className="hero-compact-inner">
-              <TaskInput onSubmit={handleStartTask} disabled={isRunning} compact />
-            </div>
-
-            {plan && <PlanView plan={plan} />}
-
-            {approvals.length > 0 && (
-              <ApprovalCard
-                approvals={approvals}
-                onResolve={handleResolveApproval}
-                taskId={taskId}
-              />
-            )}
-
-            {summary && <FinalSummary summary={summary} error={error} question={followupQuestion} />}
-            {error && !summary && <FinalSummary summary={null} error={error} question={followupQuestion} />}
-
-            {summary && !isRunning && (
-              <FollowUpInput
-                onSubmit={(q) => handleStartTask(q, lastWorkspace, taskId ?? undefined)}
-                disabled={isRunning}
-              />
-            )}
-          </section>
-
-          <section className="right-panel">
-            <Timeline events={events} running={isRunning} />
-          </section>
-        </main>
-
-        <section className="bottom-panel">
-          {toolCalls.length > 0 && <ToolCallCard calls={toolCalls} />}
-        </section>
-      </div>
-    </div>
-  );
-};
-
-export default App;
+export default function App() {
+  const [user, setUser] = useState<Account | null>();
+  const [notice, setNotice] = useState("");
+  const [dark, setDark] = useState(() => localStorage.getItem("cs-theme") === "dark");
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    localStorage.setItem("cs-theme", dark ? "dark" : "light");
+  }, [dark]);
+  const update = useCallback((next: Account | null, message = "") => {
+    identify(next); setNotice(message); setUser(next);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    let pending: AbortController | undefined;
+    const check = async () => {
+      if (document.hidden && user !== undefined) return;
+      pending?.abort();
+      const controller = new AbortController();
+      pending = controller;
+      try {
+        const current = await request<Account | null>("/api/v1/auth/session", "GET", undefined,
+          AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]), true);
+        if (active && !controller.signal.aborted && (user === undefined || current?.id !== user?.id)) {
+          update(current, !current && user ? "登录已过期，请重新登录" : "");
+        }
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        if (err instanceof ApiError && err.status === 401) {
+          if (user !== null) update(null, user ? "登录已失效，请重新登录" : "");
+        } else if (user === undefined) update(null, errorText(err));
+      }
+    };
+    const leave = () => {
+      pending?.abort();
+      update(null, "登录已过期或账号已切换，请重新登录");
+    };
+    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("codesentry-auth");
+    // Drop drafts and close the old stream immediately on account change.
+    if (channel) channel.onmessage = leave;
+    if (user === undefined) void check();
+    const timer = user ? window.setInterval(check, 60000) : undefined;
+    window.addEventListener("codesentry:expired", leave);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      active = false; pending?.abort();
+      window.clearInterval(timer);
+      channel?.close();
+      window.removeEventListener("codesentry:expired", leave);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [user, update]);
+  const theme = { dark, toggle: () => setDark(value => !value) };
+  if (user === undefined) return <div className="boot"><Busy label="正在检查登录状态" /></div>;
+  if (!user) return <Auth {...theme} notice={notice} onEnter={next => { update(next); announce(); }} />;
+  return <Workspace key={user.id} user={user} {...theme} onExit={() => { update(null); announce(); }} />;
+}

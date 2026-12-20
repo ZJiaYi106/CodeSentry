@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+import { API_BASE, requireOk } from "../lib/api";
 
 interface Entry {
   name: string;
@@ -33,10 +32,7 @@ const FolderPicker: React.FC<Props> = ({ open, onSelect, onClose }) => {
         ? `${API_BASE}/api/v1/browse?path=${encodeURIComponent(path)}`
         : `${API_BASE}/api/v1/browse`;
       const res = await fetch(url);
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.detail || `HTTP ${res.status}`);
-      }
+      await requireOk(res);
       setListing(await res.json());
     } catch (e) {
       setError((e as Error).message);

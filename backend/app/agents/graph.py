@@ -1,25 +1,18 @@
-"""LangGraph StateGraph — the core agent Query Loop.
-
-  START → planner → [tool calls?] → tool_executor → observation
-       → reflector → [continue|replan|finish]
-            replan → planner
-            finish → summarizer → END
-
-Each node mutates the shared AgentState dict.
-"""
-
+"""Task entry points. LangGraph callers adapt to the same goal loop as HTTP."""
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Literal
 
 from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from app.agents.planner import planner_node
-from app.agents.reflector import reflector_node
-from app.agents.summarizer import summarizer_node
-from app.memory.short_term import AgentState
+from app.agents.execution import execute_tool
+from app.config import get_settings
+from app.security.approval_gate import AutoApproveGate, EmitFn, _BaseGate
+from app.security.permissions import RiskLevel
+from app.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -52,78 +45,38 @@ def _initial_state(
 
 # ── Tool Execution Node ────────────────────────────────────
 
-async def tool_executor_node(state: dict[str, Any]) -> dict[str, Any]:
-    """Execute the tool for the current plan step.
-
-    Reads state["plan"][state["current_step_index"]] and executes the tool.
-    Appends result to state["tool_results"] and updates step status.
-    """
-    from app.tools.registry import ToolRegistry
-
-    logger.info("TOOL EXECUTOR | iteration=%d", state.get("iteration", 0))
-
+async def tool_executor_node(
+    state: dict[str, Any],
+    *,
+    gate: _BaseGate | None = None,
+    threshold: RiskLevel = RiskLevel.LOW,
+    emit: EmitFn | None = None,
+) -> dict[str, Any]:
+    """Execute one step and convert structured results to bounded text observations."""
     plan = state.get("plan", [])
     idx = state.get("current_step_index", 0)
-
     if idx >= len(plan):
         return state
-
+    if idx:
+        # The planner counts the first iteration of each new plan.
+        state["iteration"] += 1
     step = plan[idx]
-    tool_name = step.get("tool_name") if isinstance(step, dict) else step.tool_name
-
-    if tool_name is None:
-        # No tool — just a reasoning step, mark done and advance
-        if isinstance(step, dict):
-            step["status"] = "completed"
-        else:
-            step.status = "completed"
-        state["current_step_index"] = idx + 1
-        return state
-
-    # TODO: single-agent path does not yet route through an ApprovalGate.
-    # The default API path uses use_orchestrator=True (multi-agent), which
-    # DOES gate write_patch/run_tests. Wire a gate here if the single-agent
-    # path is exposed to untrusted input.
-    # Execute the tool
-    workspace = state.get("workspace_root", "/workspace")
-    registry = ToolRegistry(workspace)
-
-    try:
-        tool = registry.get(tool_name)
-        args = step.get("tool_args", {}) if isinstance(step, dict) else step.tool_args
-        result = await tool.run(**args)
-
-        state["tool_results"].append(result.to_dict())
-
-        if isinstance(step, dict):
-            step["status"] = "completed" if result.success else "failed"
-            step["result_summary"] = (result.data or result.error or "")[:300]
-        else:
-            step.status = "completed" if result.success else "failed"
-            step.result_summary = (str(result.data) or result.error or "")[:300]
-
-        # Add observation
-        obs = f"[{tool_name}] success={result.success} | {step.get('result_summary', '') if isinstance(step, dict) else step.result_summary}"
-        state["observations"].append(obs)
-
-    except KeyError:
-        state["error"] = f"Tool '{tool_name}' not found"
-        if isinstance(step, dict):
-            step["status"] = "failed"
-            step["result_summary"] = f"Tool not found: {tool_name}"
-        else:
-            step.status = "failed"
-            step.result_summary = f"Tool not found: {tool_name}"
-    except Exception as exc:
-        state["error"] = str(exc)
-        if isinstance(step, dict):
-            step["status"] = "failed"
-            step["result_summary"] = str(exc)[:300]
-        else:
-            step.status = "failed"
-            step.result_summary = str(exc)[:300]
-
-    # Advance to next step
+    fields = step if isinstance(step, dict) else vars(step)
+    name = fields.get("tool_name")
+    if name is None:
+        fields["status"] = "completed"
+    else:
+        registry = ToolRegistry(state["workspace_root"], candidates=state.setdefault("candidates", {}))
+        result = await execute_tool(
+            registry, name, fields.get("tool_args", {}), agent="单智能体",
+            gate=gate or AutoApproveGate(), threshold=threshold, emit=emit,
+        )
+        state["tool_results"].append({"agent": "单智能体", **result.to_dict()})
+        summary = result.error or json.dumps(result.data, ensure_ascii=False, default=str)
+        fields.update(status="completed" if result.success else "failed", result_summary=summary[:300])
+        state["observations"].append(f"[{name}] success={result.success} | {summary[:300]}")
+        if not result.success:
+            state["error"] = result.error or f"{name} failed"
     state["current_step_index"] = idx + 1
     return state
 
@@ -151,16 +104,7 @@ def _router_after_planner(state: dict[str, Any]) -> Literal["tool_executor", "su
     if next_action == "finish" or len(plan) == 0:
         return "summarizer"
 
-    # Check if we still have pending steps
-    idx = state.get("current_step_index", 0)
-    if idx < len(plan):
-        step = plan[idx]
-        tool_name = step.get("tool_name") if isinstance(step, dict) else step.tool_name
-        if tool_name:
-            return "tool_executor"
-
-    # No tool steps remaining
-    return "summarizer"
+    return "tool_executor" if state.get("current_step_index", 0) < len(plan) else "summarizer"
 
 
 def _router_after_reflector(state: dict[str, Any]) -> Literal["planner", "tool_executor", "summarizer"]:
@@ -184,112 +128,71 @@ def _router_after_reflector(state: dict[str, Any]) -> Literal["planner", "tool_e
 
 # ── Build Graph ────────────────────────────────────────────
 
-def build_agent_graph() -> CompiledStateGraph:
-    """Build and compile the LangGraph StateGraph for the CodeSentry agent."""
+def build_agent_graph(
+    *,
+    gate: _BaseGate | None = None,
+    threshold: RiskLevel = RiskLevel.LOW,
+    emit: EmitFn | None = None,
+) -> CompiledStateGraph:
+    """Expose the unified runtime through the existing compiled graph interface."""
+    async def execute(state: dict[str, Any]):
+        result = await run_agent(
+            state["task"], state["workspace_root"], max_iterations=state.get("max_iterations"),
+            auto_approve_risk=threshold.value, approval_gate=gate, emit=emit,
+            context=state.get("context", ""), checks=state.get("checks"),
+            resume=state.get("tool_results"),
+        )
+        return {**state, **result}
 
     graph = StateGraph(dict)
-
-    # Nodes
-    graph.add_node("planner", planner_node)
-    graph.add_node("tool_executor", tool_executor_node)
-    graph.add_node("observation", observation_node)
-    graph.add_node("reflector", reflector_node)
-    graph.add_node("summarizer", summarizer_node)
-
-    # Edges
-    graph.set_entry_point("planner")
-
-    graph.add_conditional_edges(
-        "planner",
-        _router_after_planner,
-        {"tool_executor": "tool_executor", "summarizer": "summarizer"},
-    )
-
-    graph.add_edge("tool_executor", "observation")
-    graph.add_edge("observation", "reflector")
-
-    graph.add_conditional_edges(
-        "reflector",
-        _router_after_reflector,
-        {
-            "planner": "planner",
-            "tool_executor": "tool_executor",
-            "summarizer": "summarizer",
-        },
-    )
-
-    graph.add_edge("summarizer", END)
-
-    compiled = graph.compile()
-    logger.info("Agent graph compiled successfully")
-    return compiled
+    graph.add_node("goal_loop", execute)
+    graph.set_entry_point("goal_loop")
+    graph.add_edge("goal_loop", END)
+    return graph.compile()
 
 
-async def run_agent(
-    task: str,
-    workspace_root: str,
-    max_iterations: int = 15,
-) -> dict[str, Any]:
-    """Run the full agent loop and return the final state.
-
-    This is the main entry point for the backend API.
-    """
-    graph = build_agent_graph()
-    initial = _initial_state(task, workspace_root, max_iterations)
-    final_state = await graph.ainvoke(initial)
-    return final_state
+async def run_agent(task: str, workspace_root: str, max_iterations: int | None = None,
+                    **kwargs: Any) -> dict[str, Any]:
+    """Single-planner entry point into the shared goal loop."""
+    return await run_orchestrator_agent(task, workspace_root, max_iterations=max_iterations,
+                                        single=True, **kwargs)
 
 
 async def run_orchestrator_agent(
     task: str,
     workspace_root: str,
-    auto_approve_risk: str = "low",
-    approval_gate: Any = None,
-    emit: Any = None,
+    auto_approve_risk: str | None = None,
+    approval_gate: _BaseGate | None = None,
+    emit: EmitFn | None = None,
+    max_iterations: int | None = None,
+    context: str = "",
+    read_only: bool = False,
+    single: bool = False,
+    checks: list[str] | None = None,
+    resume: list[dict] | None = None,
 ) -> dict[str, Any]:
-    """Run the multi-agent Orchestrator workflow.
-
-    This uses the Orchestrator → Analyst → Implementer → Reviewer pipeline
-    instead of the single-agent LangGraph loop.
-
-    ``approval_gate`` may be an :class:`ApprovalGate` (HTTP/SSE path, blocks
-    until the user resolves) or ``None`` (auto-approve, for direct usage).
-
-    ``emit`` is an optional (event_type, data) -> None sink for live SSE
-    progress / tool_call events.
-
-    Returns a dict with the full orchestrator result, suitable for API responses.
-    """
+    """Run a task and return its typed evidence and conversational reply."""
     from app.agents.orchestrator import Orchestrator
-    from app.security.permissions import RiskLevel
 
-    risk = RiskLevel(auto_approve_risk)
     orch = Orchestrator(
         workspace_root=workspace_root,
-        auto_approve_risk=risk,
-        approval_gate=approval_gate,
-        emit=emit,
+        auto_approve_risk=RiskLevel(auto_approve_risk or get_settings().auto_approve_risk_level),
+        approval_gate=approval_gate, emit=emit, max_iterations=max_iterations,
     )
-    result = await orch.run(task)
-
+    result = await orch.run(task, context=context, read_only=read_only,
+                            single=single, checks=checks, resume=resume)
     return {
         "task": task,
-        "success": result.success,
+        "goal": result.goal, "plan": result.plan, "next_action": "finish",
+        "iteration": result.iterations, "success": result.success,
+        "outcome": result.outcome,
+        "verification": result.verification,
         "phases": result.phases,
         "analyst_output": result.analyst_result.output if result.analyst_result else "",
         "implementer_output": result.implementer_result.output if result.implementer_result else "",
         "reviewer_output": result.reviewer_result.output if result.reviewer_result else "",
-        "approvals": [
-            {
-                "id": a.id,
-                "tool": a.tool_name,
-                "arguments": a.arguments,
-                "risk": a.risk_level.value,
-                "reason": a.reason,
-                "status": a.status.value,
-            }
-            for a in result.approvals
-        ],
+        "approvals": [a.to_dict() for a in result.approvals],
+        "tool_results": result.tool_results,
         "final_summary": result.final_summary,
         "error": result.error,
         "duration_ms": result.total_duration_ms,

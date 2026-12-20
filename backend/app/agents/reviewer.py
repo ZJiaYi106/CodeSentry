@@ -6,13 +6,8 @@ Test execution goes through the Orchestrator's approval gate.
 
 from __future__ import annotations
 
-import logging
-from typing import Any
 
-from app.agents.base_agent import BaseSubAgent, SubAgentResult
-from app.tools.base import ToolResult
-
-logger = logging.getLogger(__name__)
+from app.agents.base_agent import BaseSubAgent
 
 
 class Reviewer(BaseSubAgent):
@@ -30,6 +25,7 @@ class Reviewer(BaseSubAgent):
     name = "代码审查者"
     description = "审查代码变更的正确性、风格和安全性，运行测试验证。测试执行需经编排器批准。"
     allowed_tools = ["read_file", "run_tests", "git_diff"]
+    max_rounds = 4
 
     @property
     def system_prompt(self) -> str:
@@ -42,77 +38,33 @@ class Reviewer(BaseSubAgent):
             "- run_tests：执行测试命令（例如 'pytest'、'python -m pytest tests/'），需要编排器批准。\n\n"
             "规则（严格遵守）：\n"
             "1. 始终先用 git_diff 查看变更。\n"
-            "2. 如果 git_diff 为空（没有任何变更）：立即停止并报告「无代码变更——此任务为只读，无需测试。」不要调用任何其他工具。\n"
-            "3. 仅当有实际变更时：用 read_file 审查变更内容，然后调用 run_tests 一次（使用合适的命令如 'pytest' 或 'python -m pytest tests/'）。\n"
+            "2. 根据本次候选清单和 git_diff 进行审查，未跟踪的候选文件也属于变更。两者均为空时报告没有候选。\n"
+            "3. 发生变更时核对目标行为与测试范围，按任务中指定的验收命令调用 run_tests。\n"
             "4. 同一工具调用失败后绝不重试——报告失败即可。\n"
-            "5. 用中文简洁报告：变更内容、测试结果、发现的问题。"
+            "5. 对照用户目标查看实际改动。即便命令通过，如有具体未满足的要求或测试被削弱，以 REVISE 加空格开头，随后列出可验证的差距。不要仅为格式提出回修。未执行或未覆盖候选时说明尚未验证。"
         )
 
-    async def _rule_based_run(self, task_context: str) -> tuple[str, list[dict[str, Any]]]:
+    async def _rule_based_run(self, task_context: str) -> str:
         """Deterministic review fallback when the LLM is unavailable.
 
         Checks the diff, then runs the project test suite (approval-gated).
         """
-        results: list[dict[str, Any]] = []
-
-        async def _tool(name: str, **kwargs: Any) -> ToolResult:
-            try:
-                return await self._execute_tool_with_approval(name, kwargs)
-            except Exception as exc:
-                return ToolResult(tool_name=name, success=False, error=str(exc))
-
-        gd = await _tool("git_diff")
-        results.append(gd.to_dict())
+        gd = await self._tool("git_diff")
         has_changes = gd.success and not (gd.data or {}).get("empty", True)
 
-        rt = await _tool("run_tests", command="python -m pytest", timeout_seconds=60)
-        results.append(rt.to_dict())
+        rt = await self._tool("run_tests", command="python -m pytest", timeout_seconds=60)
 
-        if rt.success and isinstance(rt.data, dict):
-            test_line = f"- run_tests: 'python -m pytest' exit={rt.data.get('exit_code')}"
+        if isinstance(rt.data, dict) and "exit_code" in rt.data:
+            target = "候选版本" if rt.data.get("target") == "candidate" else "原工作区"
+            test_line = f"- {target} run_tests: 'python -m pytest' exit={rt.data['exit_code']}"
         else:
-            test_line = f"- run_tests: failed ({rt.error or 'unknown error'})"
+            test_line = f"- 测试未完成（{rt.error or '未知错误'}）"
 
         lines = [
-            f"[{self.name}] No LLM configured — rule-based review:",
+            f"[{self.name}] 规则模式审查",
             "",
-            f"- git_diff: {'uncommitted changes present' if has_changes else 'no diff / not a git repo'}",
+            "- 检测到文件变更" if has_changes else "- 未检测到文件变更",
             test_line,
             "",
-            "ORCHESTRATOR APPROVAL REQUIRED for any run_tests.",
         ]
-        return "\n".join(lines), results
-
-    async def run(self, task_context: str) -> SubAgentResult:
-        """Review changes and run tests via LLM."""
-        import time
-
-        start = time.perf_counter()
-
-        try:
-            output, tool_calls = await self._llm_call(task_context, max_rounds=4)
-            if output.startswith(f"[{self.name}] LLM call"):
-                raise RuntimeError(output)
-            success = True
-        except Exception as exc:
-            logger.warning(
-                "%s | LLM unavailable (%s) — using rule-based review",
-                self.name, exc,
-            )
-            try:
-                output, tool_calls = await self._rule_based_run(task_context)
-            except Exception as fallback_exc:
-                logger.exception("%s | rule-based review failed", self.name)
-                output = f"[{self.name}] Review failed: {fallback_exc}"
-                tool_calls = []
-            success = True
-
-        duration = (time.perf_counter() - start) * 1000
-
-        return SubAgentResult(
-            agent_name=self.name,
-            success=success,
-            output=output,
-            tool_calls=tool_calls,
-            duration_ms=duration,
-        )
+        return "\n".join(lines)

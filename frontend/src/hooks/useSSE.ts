@@ -1,241 +1,166 @@
-import { useEffect, useRef, useCallback, useState } from "react";
-import type { TimelineEvent, ApprovalRequest, ToolCall } from "../types";
-import { describeToolCall } from "../lib/describe";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { API_BASE, options, post, requireOk } from "../lib/api";
+import { readSSE } from "../lib/sse";
+import { applyEvent, initialTask } from "../lib/taskState";
+import type { ApprovalUpdate, Selection, SSEEvent } from "../types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+const TASKS = "/api/v1/tasks";
+const IDLE_TIMEOUT_MS = 90_000;
 
-// Idle timeout: if no SSE event arrives within this window, treat the
-// connection as dead and stop showing "running". Kept above the backend's
-// LLM call timeout (90s) and below its liveness ping interval (20s), so
-// missed heartbeats still get several chances before we give up.
-const SSE_IDLE_TIMEOUT_MS = 90_000; // 90 seconds
-
-interface UseSSEReturn {
-  events: TimelineEvent[];
-  plan: TimelineEvent | null;
-  toolCalls: ToolCall[];
-  approvals: ApprovalRequest[];
-  summary: string | null;
-  error: string | null;
-  connected: boolean;
-  running: boolean;
-  startTask: (task: string, workspace?: string, followupOf?: string) => Promise<string>;
-  resolveApproval: (taskId: string, approvalId: string, action: "approve" | "reject") => Promise<void>;
+interface TaskRequest extends Partial<Selection> {
+  task: string;
+  workspace_root?: string;
+  followup_of?: string;
 }
 
-export function useSSE(): UseSSEReturn {
-  const [events, setEvents] = useState<TimelineEvent[]>([]);
-  const [plan, setPlan] = useState<TimelineEvent | null>(null);
-  const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
-  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
-  const [summary, setSummary] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [running, setRunning] = useState(false);
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+interface Session {
+  controller: AbortController;
+  taskId: string | null;
+  submitting: Set<string>;
+}
 
-  const addEvent = useCallback((event: TimelineEvent) => {
-    setEvents((prev) => [...prev, event]);
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function useSSE() {
+  const [state, setState] = useState(initialTask);
+  const active = useRef<Session | null>(null);
+
+  const receive = useCallback((event: SSEEvent) => {
+    const timestamp = new Date().toISOString();
+    setState((prev) => applyEvent(prev, event, timestamp));
   }, []);
 
-  const startTask = useCallback(
-    async (task: string, workspace = "/workspace", followupOf?: string): Promise<string> => {
-      setEvents([]);
-      setPlan(null);
-      setToolCalls([]);
-      setApprovals([]);
-      setSummary(null);
-      setError(null);
-      setRunning(true);
+  // A new task or a replay owns the whole lifecycle, starting with the POST.
+  // Late responses from a previous session cannot update the current view.
+  const reset = useCallback(() => {
+    active.current?.controller.abort();
+    active.current = null;
+    setState(initialTask);
+  }, []);
 
-      const res = await fetch(`${API_BASE}/api/v1/tasks`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          task,
-          workspace_root: workspace,
-          ...(followupOf ? { followup_of: followupOf } : {}),
-        }),
-      });
-      const data = await res.json();
-      const tid = data.task_id;
-      setConnected(true);
-
-      abortRef.current = new AbortController();
-      const response = await fetch(`${API_BASE}/api/v1/tasks/${tid}/stream`, {
-        signal: abortRef.current.signal,
-      });
-
-      if (!response.body) {
-        setError("无法获取 SSE 流");
-        setRunning(false);
-        return tid;
-      }
-
-      const reader = response.body.getReader();
-      readerRef.current = reader;
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      // ── Idle timeout: reset on every event, fire if silent too long ──
-      let idleTimer: ReturnType<typeof setTimeout> | null = null;
-
-      const resetIdleTimer = () => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          setError("SSE 流超时：60 秒内未收到新事件，连接可能已断开");
-          setConnected(false);
-          setRunning(false);
-          readerRef.current?.cancel();
-        }, SSE_IDLE_TIMEOUT_MS);
-      };
-
-      // Start the idle timer — first event should arrive soon
-      resetIdleTimer();
-
-      const readLoop = async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() || "";
-
-            let currentEvent = "";
-            for (const line of lines) {
-              if (line.startsWith("event: ")) {
-                currentEvent = line.slice(7).trim();
-              } else if (line.startsWith("data: ")) {
-                const raw = line.slice(6);
-                try {
-                  const parsed = JSON.parse(raw);
-                  processSSEEvent(currentEvent, parsed);
-                  resetIdleTimer(); // received an event — reset idle countdown
-                } catch {
-                  // skip malformed
-                }
-              }
-            }
-          }
-        } catch (err) {
-          if ((err as Error).name !== "AbortError") {
-            setError((err as Error).message);
-          }
-        } finally {
-          if (idleTimer) clearTimeout(idleTimer);
-        }
-        setConnected(false);
-        setRunning(false);
-      };
-
-      readLoop();
-      return tid;
-    },
-    [addEvent]
-  );
-
-  const processSSEEvent = useCallback(
-    (eventType: string, data: Record<string, unknown>) => {
-      const ts = new Date().toISOString();
-
-      switch (eventType) {
-        case "ping":
-          // Liveness heartbeat from the backend — no UI action, just resets
-          // the idle timer (done in the read loop for every event).
-          break;
-        case "plan": {
-          const steps = (data.steps as unknown[])?.length || 0;
-          setPlan({ id: ts, type: "plan", content: JSON.stringify(data), agent: "规划者", timestamp: ts });
-          addEvent({ id: ts, type: "plan", content: `生成了 ${steps} 个执行步骤`, agent: "规划者", timestamp: ts });
-          break;
-        }
-        case "tool_call": {
-          const incoming = data as unknown as ToolCall;
-          const agent = String(incoming.agent || "智能体");
-          const ok = incoming.success === false ? " ✗" : " ✓";
-          setToolCalls((prev) => [...prev, incoming]);
-          addEvent({
-            id: ts,
-            type: "tool_call",
-            content: describeToolCall(incoming) + ok,
-            agent,
-            timestamp: ts,
-          });
-          break;
-        }
-        case "approval_required": {
-          const toolName = String(data.tool_name || data.tool || "未知");
-          const incoming = data as unknown as ApprovalRequest;
-          // Upsert by id: the gate emits once at request time (status: pending)
-          // and the final ledger may re-emit with the resolved status. Avoid
-          // duplicate cards by replacing an existing entry with the same id.
-          setApprovals((prev) => {
-            const idx = prev.findIndex((a) => a.id === incoming.id);
-            if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = { ...next[idx], ...incoming };
-              return next;
-            }
-            return [...prev, incoming];
-          });
-          addEvent({ id: ts, type: "approval", content: `需要审批：${toolName}`, agent: "编排器", timestamp: ts });
-          break;
-        }
-        case "observation":
-          addEvent({ id: ts, type: "observation", content: String(data.content || "").slice(0, 200), agent: "观察者", timestamp: ts });
-          break;
-        case "reflection":
-          addEvent({ id: ts, type: "reflection", content: String(data.content || ""), agent: "反思者", timestamp: ts });
-          break;
-        case "progress": {
-          const msg = String(data.message || "");
-          const pct = data.percent;
-          const text = typeof pct === "number" ? `[${pct}%] ${msg}` : msg;
-          addEvent({ id: ts, type: "reflection", content: text, agent: "系统", timestamp: ts });
-          break;
-        }
-        case "summary":
-          setSummary(String(data.changes || ""));
-          addEvent({ id: ts, type: "summary", content: "任务完成，报告已生成", agent: "总结者", timestamp: ts });
-          break;
-        case "error":
-          setError(String(data.message || "未知错误"));
-          addEvent({ id: ts, type: "reflection", content: `错误：${data.message}`, agent: "系统", timestamp: ts });
-          break;
-        case "done":
-          setRunning(false);
-          addEvent({ id: ts, type: "summary", content: "全部完成", agent: "系统", timestamp: ts });
-          break;
-      }
-    },
-    [addEvent]
-  );
-
-  const resolveApproval = useCallback(
-    async (tid: string, approvalId: string, action: "approve" | "reject") => {
-      await fetch(`${API_BASE}/api/v1/tasks/${tid}/approve`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ approval_id: approvalId, action }),
-      });
-      setApprovals((prev) =>
-        prev.map((a) => (a.id === approvalId ? { ...a, status: action === "approve" ? "approved" : "rejected" } : a))
-      );
-    },
-    []
-  );
-
-  useEffect(() => {
-    return () => {
-      readerRef.current?.cancel();
-      abortRef.current?.abort();
-      setConnected(false);
-      setRunning(false);
+  const begin = useCallback(async (input: TaskRequest | { taskId: string }) => {
+    active.current?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const session: Session = {
+      controller, taskId: "taskId" in input ? input.taskId : null, submitting: new Set(),
     };
-  }, []);
+    active.current = session;
+    if ("taskId" in input) {
+      setState({ ...initialTask, taskId: input.taskId, running: true });
+    } else {
+      setState({ ...initialTask, running: true });
+    }
 
-  return { events, plan, toolCalls, approvals, summary, error, connected, running, startTask, resolveApproval };
+    const fail = (error: string) => {
+      if (signal.aborted) return;
+      setState((prev) => ({
+        ...prev, error, connected: false, running: false, canReconnect: Boolean(session.taskId),
+      }));
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const watch = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        fail("90 秒内没有收到响应，请检查连接后重试。");
+        controller.abort();
+      }, IDLE_TIMEOUT_MS);
+    };
+    watch();
+    signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+
+    const subscribe = async (taskId: string) => {
+      try {
+        const response = await fetch(`${API_BASE}${TASKS}/${encodeURIComponent(taskId)}/stream`, options(signal));
+        if (signal.aborted) return;
+        await requireOk(response);
+        if (signal.aborted) return;
+        const contentType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+        if (!response.body || contentType !== "text/event-stream") {
+          throw new Error("服务未返回有效的任务事件流");
+        }
+        // This endpoint replays the full history, including any pending approval.
+        setState({ ...initialTask, taskId, connected: true, running: true });
+        watch();
+        for await (const event of readSSE(response.body, signal, watch)) {
+          if (signal.aborted) return;
+          receive(event);
+          if (event.type === "done" || event.type === "error") return;
+        }
+        fail("连接已中断，尚未收到任务结果。");
+      } catch (error) {
+        fail(`无法接收任务进度。 ${errorText(error)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    try {
+      if ("task" in input) {
+        const result = await post<{ task_id: string }>(TASKS, input, signal);
+        if (signal.aborted) return null;
+        if (typeof result?.task_id !== "string" || !result.task_id.trim()) {
+          throw new Error("服务未返回任务 ID");
+        }
+        session.taskId = result.task_id;
+        setState((prev) => ({ ...prev, taskId: result.task_id }));
+      }
+      if (session.taskId) void subscribe(session.taskId);
+      return session.taskId;
+    } catch (error) {
+      clearTimeout(timer);
+      fail(`无法创建任务。 ${errorText(error)}`);
+      return null;
+    }
+  }, [receive]);
+
+  const startTask = useCallback((task: string, workspace?: string, followupOf?: string, selection?: Selection) => begin({
+    ...selection,
+    task, workspace_root: workspace?.trim() || undefined, followup_of: followupOf,
+  }), [begin]);
+
+  const openTask = useCallback((taskId: string) => begin({ taskId }), [begin]);
+
+  const reconnect = () => {
+    if (state.canReconnect && state.taskId) void begin({ taskId: state.taskId });
+  };
+
+  const resolveApproval = useCallback(async (taskId: string, id: string, action: "approve" | "reject") => {
+    const session = active.current;
+    if (!session || taskId !== session.taskId || session.submitting.has(id)) return;
+    const { signal } = session.controller;
+    if (signal.aborted) return;
+    const updatePending = (submitting: boolean, error?: string) => {
+      setState((prev) => ({
+        ...prev,
+        approvals: prev.approvals.map((a) =>
+          a.id === id && a.status === "pending" ? { ...a, submitting, error } : a),
+      }));
+    };
+    session.submitting.add(id);
+    updatePending(true);
+    try {
+      const result = await post<{ approval: ApprovalUpdate }>(
+        `${TASKS}/${encodeURIComponent(taskId)}/approve`,
+        { approval_id: id, action },
+        AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      );
+      if (signal.aborted) return;
+      const approval = result?.approval;
+      if (approval?.id !== id || !["approved", "rejected", "auto_approved"].includes(approval.status || "")) {
+        throw new Error("服务未确认本次审批");
+      }
+      receive({ type: "approval_resolved", data: approval });
+    } catch (error) {
+      if (!signal.aborted) updatePending(false, `审批提交失败。 ${errorText(error)}`);
+    } finally {
+      session.submitting.delete(id);
+    }
+  }, [receive]);
+
+  useEffect(() => () => active.current?.controller.abort(), []);
+
+  return { ...state, startTask, openTask, reset, reconnect, resolveApproval };
 }

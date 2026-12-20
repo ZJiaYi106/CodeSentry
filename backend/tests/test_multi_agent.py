@@ -203,10 +203,11 @@ class TestOrchestrator:
         result = await orch.run("Optimize code")
 
         summary = result.final_summary
-        assert "CodeSentry Report" in summary
-        assert "Repository Analysis" in summary
-        assert "Implementation" in summary
-        assert "Review & Tests" in summary
+        assert result.outcome == "degraded"
+        assert "规则模式" in summary and "main.py" in summary
+        assert "## 代码变更" not in summary and "## 测试结果" in summary
+        assert "审批: 1 项" in summary and "auto_approved" in summary
+        assert f"耗时: {result.total_duration_ms:.0f}ms" in summary
 
     @pytest.mark.asyncio
     async def test_reports_duration(self, tmp_path: Path):

@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ============================================================
 # CodeSentry — Docker Compose (development)
 # ============================================================
@@ -12,14 +10,17 @@ services:
       dockerfile: Dockerfile
     container_name: codesentry-backend
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     environment:
-      - MODEL_PROVIDER=${MODEL_PROVIDER:-openai}
-      - MODEL_NAME=${MODEL_NAME:-gpt-4o}
-      - MODEL_BASE_URL=${MODEL_BASE_URL:-https://api.openai.com/v1}
-      - MODEL_API_KEY=${MODEL_API_KEY:-sk-your-api-key-here}
+      - CODESENTRY_DATA_DIR=/data/codesentry
+      - MODEL_EXTRA_ORIGINS=${MODEL_EXTRA_ORIGINS:-}
+      - MODEL_FAKE_IP_DNS=${MODEL_FAKE_IP_DNS:-true}
+      - SESSION_HOURS=${SESSION_HOURS:-168}
+      - SESSION_SECURE=${SESSION_SECURE:-false}
       - MAX_ITERATIONS=${MAX_ITERATIONS:-15}
-      - WORKSPACE_ROOT=/workspace
+      - CONTEXT_COMPRESSION_THRESHOLD_TOKENS=${CONTEXT_COMPRESSION_THRESHOLD_TOKENS:-8000}
+      - AGENT_TEMPERATURE=${AGENT_TEMPERATURE:-0.1}
+      - AUTO_APPROVE_RISK_LEVEL=${AUTO_APPROVE_RISK_LEVEL:-low}
       - POSTGRES_HOST=postgres
       - POSTGRES_PORT=5432
       - POSTGRES_USER=codesentry
@@ -27,13 +28,19 @@ services:
       - POSTGRES_DB=codesentry
       - CHROMA_HOST=chromadb
       - CHROMA_PORT=8000
+      - CHROMA_EMBEDDING_ENABLED=${CHROMA_EMBEDDING_ENABLED:-true}
+      - HF_ENDPOINT=${HF_ENDPOINT:-}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - PROMPT_CACHE_ENABLED=${PROMPT_CACHE_ENABLED:-true}
-      - CORS_ORIGINS=http://localhost:5173,http://localhost:3000
+      - PROMPT_CACHE_TTL_SECONDS=${PROMPT_CACHE_TTL_SECONDS:-3600}
+      - TASK_RETENTION_SECONDS=${TASK_RETENTION_SECONDS:-604800}
+      - TASK_HISTORY_LIMIT=${TASK_HISTORY_LIMIT:-100}
+      - TASK_HISTORY_BYTES=${TASK_HISTORY_BYTES:-67108864}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000}
     volumes:
       - ./backend:/app
-      - workspace_data:/workspace
+      - account_data:/data/codesentry
     depends_on:
       postgres:
         condition: service_healthy
@@ -48,9 +55,9 @@ services:
       dockerfile: Dockerfile
     container_name: codesentry-frontend
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     environment:
-      - VITE_API_BASE_URL=http://localhost:8000
+      - VITE_API_BASE_URL=${VITE_API_BASE_URL:-http://localhost:${BACKEND_PORT:-8000}}
     volumes:
       - ./frontend:/app
       - /app/node_modules
@@ -67,7 +74,7 @@ services:
       POSTGRES_PASSWORD: codesentry_dev
       POSTGRES_DB: codesentry
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -82,7 +89,7 @@ services:
     image: chromadb/chroma:latest
     container_name: codesentry-chromadb
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     volumes:
       - chroma_data:/chroma/chroma
     restart: unless-stopped
@@ -92,13 +99,13 @@ services:
     image: redis:7-alpine
     container_name: codesentry-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     restart: unless-stopped
 
 volumes:
-  workspace_data:
+  account_data:
   postgres_data:
   chroma_data:
   redis_data:

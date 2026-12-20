@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from app.agents.prompts import SUMMARIZER_SYSTEM_PROMPT
-from app.models.provider import get_model
+from app.models.options import text_content
+from app.models.provider import ModelNotConfigured, get_model, invocation_error
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +93,11 @@ async def summarizer_node(state: dict[str, Any]) -> dict[str, Any]:
     observations = state.get("observations", [])
     iteration = state.get("iteration", 0)
 
+    if state.get("error"):
+        state["final_summary"] = _build_fallback_summary(state)
+        state["next_action"] = "finish"
+        return state
+
     try:
         model = get_model()
 
@@ -136,20 +143,19 @@ async def summarizer_node(state: dict[str, Any]) -> dict[str, Any]:
         if cached_response:
             summary = cached_response
         else:
-            import asyncio as _asyncio
-            try:
-                result = await _asyncio.wait_for(model.ainvoke(prompt), timeout=90)
-            except _asyncio.TimeoutError:
-                logger.warning("SUMMARIZER | LLM call timed out, using fallback")
-                raise
-            summary = result.content if hasattr(result, "content") else str(result)
+            async with asyncio.timeout(90):
+                result = await model.ainvoke(prompt)
+            summary = text_content(result.content) if hasattr(result, "content") else str(result)
             try:
                 await cache_set("summarizer", prompt, summary)
             except Exception:
                 pass
 
+    except ModelNotConfigured:
+        state["degraded"] = True
+        summary = _build_fallback_summary(state)
     except Exception as exc:
-        logger.warning("LLM summarizer failed, using fallback: %s", exc)
+        state["error"] = invocation_error(exc)
         summary = _build_fallback_summary(state)
 
     state["final_summary"] = summary

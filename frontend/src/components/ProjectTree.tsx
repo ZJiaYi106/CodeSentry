@@ -13,8 +13,10 @@ interface TreeNodeViewProps {
   forceOpen?: boolean;
 }
 
+const treeRow = /^([\s│|]*)(?:├──|└──|\+--|\|--)\s*(.*)$/;
+
 function hasTreeMarkers(text: string): boolean {
-  return text.split("\n").filter((line) => /(?:├──|└──|\+--|\|--)/.test(line)).length >= 2;
+  return text.split("\n").filter((line) => treeRow.test(line)).length >= 2;
 }
 
 function parseTree(source: string): TreeNode {
@@ -24,21 +26,25 @@ function parseTree(source: string): TreeNode {
     .filter((line) => line.trim());
 
   const firstLine = lines[0]?.trim() || ".";
+  // Reports may include a project name, start with "└── ./", or begin
+  // directly with a file. Preserve the first child of a rootless tree.
+  const firstRow = firstLine.match(treeRow);
+  const hasRoot = !firstRow || /^\.([\\/])?$/.test(firstRow[2]);
   const root: TreeNode = {
-    name: firstLine,
+    name: firstRow ? "." : firstLine.replace(/[\\/]$/, "") || ".",
     description: "",
     isDirectory: true,
     children: [],
   };
-  const stack: TreeNode[] = [root];
+  const stack = [{ node: root, column: -1 }];
 
-  for (const line of lines.slice(1)) {
-    const marker = line.match(/(?:├──|└──|\+--|\|--)\s*(.*)$/);
+  for (const line of lines.slice(hasRoot ? 1 : 0)) {
+    const marker = line.match(treeRow);
     if (!marker) continue;
 
-    const markerIndex = marker.index ?? 0;
-    const depth = Math.max(1, Math.round(markerIndex / 4) + 1);
-    const rawName = marker[1].trim();
+    const column = marker[1].length;
+    const rawName = marker[2].trim();
+    if (!rawName) continue;
     const comment = rawName.match(/^(.*?)\s+#\s+(.*)$/);
     const nameWithSlash = comment?.[1]?.trim() || rawName;
     const description = comment?.[2]?.trim() || "";
@@ -51,11 +57,13 @@ function parseTree(source: string): TreeNode {
       children: [],
     };
 
-    while (stack.length > depth) stack.pop();
-    const parent = stack[depth - 1] || stack[stack.length - 1];
+    // Track actual indentation. Truncated trees can skip levels, so a
+    // numeric depth is not a valid array index into the ancestor stack.
+    while (stack.length > 1 && stack[stack.length - 1].column >= column) stack.pop();
+    const parent = stack[stack.length - 1].node;
+    parent.isDirectory = true;
     parent.children.push(node);
-    stack.length = depth;
-    stack.push(node);
+    stack.push({ node, column });
   }
 
   return root;

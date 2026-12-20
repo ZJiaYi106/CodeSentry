@@ -5,7 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from app.memory.compressor import compress_if_needed, estimate_tokens
 from app.memory.short_term import AgentState, NextAction, PlanStep
@@ -58,6 +58,67 @@ class TestAgentStateDataclass:
 
 
 class TestCompressor:
+    @pytest.mark.asyncio
+    async def test_small_remaining_budget_with_system_message(self):
+        system = SystemMessage(content="Keep all instructions.")
+        messages = [system] + [HumanMessage(content="task" * 100) for _ in range(10)]
+        result = await compress_if_needed(messages, model=None, threshold_tokens=10)
+        assert result[0] is system
+        assert estimate_tokens(result) <= 10
+        assert result[-1].content
+
+    @pytest.mark.asyncio
+    async def test_parallel_tool_replies_stay_with_request(self):
+        request = AIMessage(content="", tool_calls=[
+            {"id": key, "name": "read_file", "args": {"file_path": key}} for key in ("a", "b")
+        ])
+        result_a = ToolMessage(content="a" * 10000, tool_call_id="a")
+        result_b = ToolMessage(content="b" * 10000, tool_call_id="b")
+        # A six-message tail alone would start in the middle of this exchange.
+        messages = [HumanMessage(content="Analyze"), request, result_a, result_b] + [
+            HumanMessage(content="keep") for _ in range(4)
+        ]
+        result = await compress_if_needed(messages, model=None, threshold_tokens=200)
+        assert estimate_tokens(result) <= 200
+        assert result[1] is request
+        assert [m.tool_call_id for m in result if isinstance(m, ToolMessage)] == ["a", "b"]
+        assert result[-1].content == "keep"
+        assert result_a.content == "a" * 10000
+
+    @pytest.mark.asyncio
+    async def test_large_tool_arguments_are_summarized_as_a_complete_exchange(self):
+        call = AIMessage(content="", tool_calls=[
+            {"id": "a", "name": "write_patch", "args": {"content": "x" * 8000}}
+        ])
+        history = [
+            HumanMessage(content="Fix main.py"), call,
+            ToolMessage(content="failed", tool_call_id="a"), HumanMessage(content="Report"),
+        ]
+        assert estimate_tokens(history) > 1000
+        result = await compress_if_needed(history, model=None, threshold_tokens=250)
+        assert estimate_tokens(result) <= 250
+        assert not any(isinstance(m, (ToolMessage, AIMessage)) for m in result)
+        assert "failed" in result[0].content
+        assert result[-1].content == "Report"
+
+    @pytest.mark.asyncio
+    async def test_short_oversize_tool_output_is_clipped(self):
+        call = AIMessage(content="", tool_calls=[{"id": "a", "name": "read_file", "args": {}}])
+        history = [HumanMessage(content="Read"), call, ToolMessage(content="A" * 20000, tool_call_id="a")]
+        result = await compress_if_needed(history, model=None, threshold_tokens=100)
+        assert estimate_tokens(result) <= 100
+        assert result[1] is call and result[2].tool_call_id == "a"
+        assert "truncated" in result[2].content
+
+    @pytest.mark.asyncio
+    async def test_bounded_model_summary(self):
+        model = AsyncMock()
+        model.ainvoke.return_value = AIMessage(content="summary" * 1000)
+        messages = [HumanMessage(content="old task" * 50) for _ in range(10)]
+        result = await compress_if_needed(messages, model=model, threshold_tokens=200)
+        model.ainvoke.assert_awaited_once()
+        assert estimate_tokens(result) <= 200
+
     def test_estimate_tokens_empty(self):
         assert estimate_tokens([]) == 0
 

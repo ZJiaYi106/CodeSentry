@@ -1,298 +1,126 @@
-# CodeSentry
+<p align="center">
+  <img src="./frontend/public/codesentry.svg" alt="" width="64" height="64">
+</p>
 
-AI Coding Agent — analyze, plan, and modify code repositories with multi-agent safety controls.
+<h1 align="center">CodeSentry</h1>
 
-## Architecture
+<p align="center">在项目副本中审查代码、修改文件、运行测试</p>
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Frontend (React + Vite)                   │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌───────────────┐  │
-│  │Task Plan │ │Timeline  │ │Tool Calls│ │Diff & Results │  │
-│  └──────────┘ └──────────┘ └──────────┘ └───────────────┘  │
-└──────────────────────┬──────────────────────────────────────┘
-                       │ REST + SSE (real-time streaming)
-┌──────────────────────┴──────────────────────────────────────┐
-│                    FastAPI Backend                           │
-│  ┌──────────────────────────────────────────────────────┐   │
-│  │              Orchestrator Agent                       │   │
-│  │  Planner → Analyst → Implementer → Reviewer → Done   │   │
-│  │            (read-only)  (write-gated)  (exec-gated)  │   │
-│  └──────────────────────────────────────────────────────┘   │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐   │
-│  │Tools (6) │ │Security  │ │Memory    │ │Prompt Cache  │   │
-│  │list_files│ │RBAC+Risk │ │Short-term│ │Redis/memory   │   │
-│  │search_cd │ │+Audit    │ │ChromaDB  │ │hit/miss logs  │   │
-│  │read_file │ │+Approve  │ │+Compress │ │               │   │
-│  │write_ptch│ │          │ │          │ │               │   │
-│  │run_tests │ │          │ │          │ │               │   │
-│  │git_diff  │ │          │ │          │ │               │   │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────────┘   │
-└──────────────────────┬──────────────────────────────────────┘
-                       │
-┌──────────────────────┴──────────────────────────────────────┐
-│                 Infrastructure                              │
-│  ┌────────┐ ┌────────┐ ┌──────────┐                        │
-│  │PostgreSQL│ │ChromaDB│ │Redis     │  Docker Compose       │
-│  │(Audit)  │ │(Vector)│ │(Cache)   │                        │
-│  └────────┘ └────────┘ └──────────┘                        │
-└─────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#模型设置">模型设置</a> ·
+  <a href="#任务验收">任务验收</a> ·
+  <a href="./docs/reference.md">部署与接口</a>
+</p>
 
-## Quick Start
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/images/workbench-dark.png">
+  <img src="./docs/images/workbench-light.png" alt="CodeSentry 工作台，左侧为项目和最近任务，右侧为测试失败原因、修改建议和验证命令" width="100%">
+</picture>
 
-### Prerequisites
+<p align="center"><sub>预览使用仓库自带的 Python 示例和模拟会话。</sub></p>
 
-- Python 3.11+
-- Node.js 20+ (for frontend)
-- Docker & Docker Compose (optional, for full deployment)
+## 快速开始
 
-### Local Development
+准备 Python 3.11 和 Node.js 20 或更高版本。在仓库根目录打开两个终端。首次启动可以跳过 `.env` 和模型配置。
+
+**终端一 · 启动后端**
 
 ```bash
-# 1. Configure
-cp .env.example .env
-# Edit .env with your MODEL_API_KEY
-
-# 2. Backend
 cd backend
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m app
+```
 
-# 3. Frontend (separate terminal)
+**终端二 · 启动前端**
+
+```bash
 cd frontend
-npm install
-npm run dev
-
-# 4. Open http://localhost:5173
+npm ci
+npm run dev -- --host 127.0.0.1
 ```
 
-### Docker Compose
+打开[工作台](http://127.0.0.1:5173)，点击「立即注册」。首次登录会创建空项目，可以直接[试跑示例](#试跑示例)。[健康检查](http://127.0.0.1:8000/health)可确认后端是否已启动。
+
+使用 Windows 时，将激活命令换成 `.venv\Scripts\Activate.ps1`。端口冲突或使用容器时，请看[端口与部署](./docs/reference.md#端口与部署)。
+
+## 试跑示例
+
+1. 点击「导入本地项目」，选择 [demos/demo1_fix_typo/workspace](./demos/demo1_fix_typo/workspace)，确认只有 `utils.py` 和 `test_utils.py` 两个文件。
+2. 选择「离线模式」，发送「分析项目结构」。这一步按规则列出文件，无需密钥。离线模式无法理解图片，也不会生成代码修改。
+3. [配置模型](#模型设置)后切换到 **Ask**，输入 `@utils.py @test_utils.py 测试为什么失败？`，查看两个函数中拼错的变量名。
+4. 切换到 **Agent**，发送「修复变量名拼写，保持现有测试不变」。在审批卡中检查改动，按需批准写入和[隔离测试](#任务验收)。
+
+导入只复制 UTF-8 文本，原目录保持不变。每次最多 1,000 个文件、合计 12 MiB，单文件上限为 1 MB。浏览器会跳过隐藏项、常见依赖和二进制文件。**导入前请移除密钥和敏感文件。**
+
+## 工作台操作
+
+| 模式     | 适用场景                       | 文件操作                 |
+| :------- | :----------------------------- | :----------------------- |
+| Ask      | 解读代码、定位错误、审查差异   | 只读                     |
+| Agent    | 分工分析、修改、审查和复测     | 按审批策略写入候选文件   |
+| 单智能体 | 按计划逐步执行，失败时重新规划 | 沿用相同的审批和验收规则 |
+
+- **引用与追问**　输入 `@` 选择文件，按 `Enter` 发送，按 `Shift + Enter` 换行。使用 `⌘ K` 或 `Ctrl K` 搜索历史任务，打开后可以继续追问。
+- **粘贴图片**　按 `⌘ V` 或 `Ctrl V`，也可以点「＋ → 添加图片」。选择支持图片的模型。每轮最多 4 张静态 PNG、JPEG 或 WebP，单张 5 MiB，合计 12 MiB。
+- **阅读公式**　新回复和历史消息都支持 `$…$`、`$$…$$`、`\(…\)` 和 `\[…\]`。独立公式居中，长公式可横向滚动。「复制回复」保留原始 Markdown 和 LaTeX。
+- **暂停与继续**　暂停会撤回待审批操作。「继续任务」从已保留的候选文件启动关联任务，重新检查版本并申请必要权限。
+
+## 模型设置
+
+打开「模型设置 → 添加模型」，选择服务商或「自定义接口 · 中转站」。填写接口地址和密钥，点击「拉取模型」或手动输入模型 ID，最后点击「保存并使用」。
+
+公网 HTTPS 中转站可由账号自行配置。使用聊天补全协议时，裸域名默认补全 `/v1`，可取消勾选。已填写的路径保持原样。切换接口地址或协议需要重新输入密钥。
+
+| 操作     | 可以看到什么                                       |
+| :------- | :------------------------------------------------- |
+| 拉取模型 | 服务商返回的模型列表，可搜索和多选                 |
+| 测试连接 | 本次连接状态、响应延迟、首字延迟、生成速度和总耗时 |
+| 测速对比 | 每批最多比较 8 个模型，标出近期响应较快的配置      |
+| 项目推荐 | 根据当前项目和模式的历史验收通过率选择配置         |
+| 思考强度 | 自动、低、中、高，支持为当前对话临时调整           |
+
+拉取列表不生成内容。测速会发送简短的测试提示，可能产生费用。测速不会发送项目文件，也不会自动切换模型。详见[指标与推荐规则](./docs/reference.md#指标与推荐规则)。
+
+> **数据去向**　模型配置、项目、任务和附件按账号隔离。在线服务商会收到密钥、相关代码、对话上下文和本轮图片，请只使用可信接口。网页账号不会继承后端的模型密钥。
+
+## 任务验收
+
+已有文件的修改会保存为 `utils.new.py`、`utils.new-2.py` 等候选文件。可以在「项目文件」中预览或下载。测试会把本轮候选放回临时副本中的目标路径，再运行检查。后续修改会使旧的测试结果失效。
+
+网页端运行测试需要在**后端宿主机**安装 Docker，并从仓库根目录构建测试镜像。
 
 ```bash
-cp .env.example .env
-docker-compose up -d
-curl http://localhost:8000/health
-# → {"status":"ok","version":"0.1.0","provider":"openai","model":"gpt-4o"}
+docker build -t codesentry-test-runner:local sandbox
 ```
 
-### Run Demos (no API key needed)
+在根目录的 `.env` 中设置 `ACCOUNT_TEST_IMAGE=codesentry-test-runner:local`，重启宿主机上的后端。测试容器断网，项目以只读方式挂载。需要额外依赖时，请提前装进测试镜像。
+
+点击「＋ → 添加验收命令」，每行一条，最多 6 条。示例项目可以使用 `python -m pytest -q test_utils.py`。工作台会合并自动识别的检查与手动命令。
+
+- 验收失败后，系统会根据失败用例和输出最多再修改两轮。写入和复测仍需遵循审批策略。
+- 环境不可用时会保留候选并标明阻塞原因。验收通过只覆盖实际运行的检查。
+
+## 开发与测试
+
+安装依赖后，在仓库根目录运行以下命令。
 
 ```bash
-cd backend
-python ../demos/demo1_fix_typo/run_demo.py
-python ../demos/demo2_add_docstring/run_demo.py
-python ../demos/demo3_refactor/run_demo.py
+(cd backend && .venv/bin/python -m pytest -q tests/)
+(cd frontend && npm test && npm run build)
 ```
 
-All three demos demonstrate the full agent pipeline without requiring an LLM API key (rule-based fallback).
+| 入口                                     | 内容                                       |
+| :--------------------------------------- | :----------------------------------------- |
+| [前端](./frontend/src)                   | React 工作台、模型设置、图片输入与公式排版 |
+| [后端](./backend/app)                    | 账号、任务编排、审批、模型调用与历史记录   |
+| [测试镜像](./sandbox)                    | 网页任务使用的隔离执行环境                 |
+| [配置示例](./.env.example)               | 服务端口、会话、模型地址与存储选项         |
+| [开发参考](./docs/reference.md)          | 容器部署、权限、存储、接口和任务状态       |
+| [持续集成](./.github/workflows/test.yml) | 前后端回归测试、端口映射和生产构建         |
 
-## Permission Model
-
-| Risk Level | Tools | Auto-Approved | Requires Approval |
-|------------|-------|:---:|:---:|
-| **low** | `list_files`, `search_code`, `read_file`, `git_diff` | Yes | No |
-| **medium** | `run_tests` | No | Yes (UI card) |
-| **high** | `write_patch` | No | Yes (UI card) |
-
-Configurable via `AUTO_APPROVE_RISK_LEVEL` in `.env` (`low` / `medium` / `high` / `none`).
-
-## Multi-Agent Tool Isolation
-
-| Sub-Agent | list_files | search_code | read_file | write_patch | run_tests | git_diff |
-|-----------|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Analyst** (read-only) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ |
-| **Implementer** (write-gated) | ❌ | ❌ | ✅ | ✅* | ❌ | ❌ |
-| **Reviewer** (exec-gated) | ❌ | ❌ | ✅ | ❌ | ✅* | ✅ |
-
-`*` = requires Orchestrator approval. No sub-agent has read + write + execute simultaneously.
-
-## Data Flow
-
-```
-User Task → POST /api/v1/tasks
-  → Orchestrator searches long-term memory (ChromaDB)
-  → Analyst explores repo (list_files, search_code, read_file)
-  → Implementer proposes changes (write_patch → approval required)
-  → Reviewer validates (run_tests → approval required)
-  → Summarizer produces final report
-  → extract_and_store_insights() → ChromaDB (for future tasks)
-  → SSE events stream to frontend (plan, tool_calls, approvals, summary)
-```
-
-## Agent Query Loop (LangGraph)
-
-```
-START → Planner → [tool calls?] → Tool Executor → Observation
-       → Reflector → [continue | replan | finish]
-            replan → Planner
-            finish → Summarizer → END
-
-Long-term memory injected into Planner prompt before each planning cycle.
-Context compressed when estimated tokens exceed threshold (default 8000).
-```
-
-## Memory System
-
-| Type | Storage | Content | Trigger |
-|------|---------|---------|---------|
-| Short-term | LangGraph State | Task state, tool observations, plan steps | Every node execution |
-| Long-term | ChromaDB (3 collections) | Fix patterns, conventions, preferences | After task completion + on new task retrieval |
-| Compression | LLM summary + truncation | Compresses old messages into dense summary | When estimated tokens > 8000 |
-
-## Configuration
-
-See `.env.example` for all options. Key settings:
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `MODEL_PROVIDER` | `openai` / `anthropic` / `hermes` | `openai` |
-| `MODEL_NAME` | Model identifier | `gpt-4o` |
-| `MODEL_BASE_URL` | API base URL | `https://api.openai.com/v1` |
-| `MODEL_API_KEY` | API key | — |
-| `MAX_ITERATIONS` | Max agent loop iterations | `15` |
-| `WORKSPACE_ROOT` | Sandbox root path | `/workspace` |
-| `AUTO_APPROVE_RISK_LEVEL` | Auto-approve threshold | `low` |
-| `CONTEXT_COMPRESSION_THRESHOLD_TOKENS` | Compression trigger | `8000` |
-| `PROMPT_CACHE_ENABLED` | Enable prompt caching | `true` |
-
-## Model Provider Switching
-
-No provider is hardcoded. Switch via env vars:
-
-```bash
-# OpenAI
-MODEL_PROVIDER=openai
-MODEL_NAME=gpt-4o
-MODEL_BASE_URL=https://api.openai.com/v1
-
-# Anthropic Claude
-MODEL_PROVIDER=anthropic
-MODEL_NAME=claude-sonnet-5-20251001
-MODEL_BASE_URL=https://api.anthropic.com
-
-# Local Hermes / any OpenAI-compatible
-MODEL_PROVIDER=hermes
-MODEL_NAME=hermes-3
-MODEL_BASE_URL=http://localhost:8080/v1
-```
-
-## API Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/health` | Health check + provider info |
-| `POST` | `/api/v1/tasks` | Submit a task |
-| `GET` | `/api/v1/tasks` | List all tasks |
-| `GET` | `/api/v1/tasks/{id}` | Get task status/results |
-| `GET` | `/api/v1/tasks/{id}/stream` | SSE event stream |
-| `POST` | `/api/v1/tasks/{id}/approve` | Approve/reject action |
-
-## Project Structure
-
-```
-CodeSentry/
-├── backend/
-│   ├── app/
-│   │   ├── main.py              # FastAPI entry
-│   │   ├── config.py            # Env-based configuration
-│   │   ├── db.py                # PostgreSQL (SQLAlchemy async)
-│   │   ├── agents/              # Agent implementations
-│   │   │   ├── orchestrator.py  # Multi-agent coordinator
-│   │   │   ├── graph.py         # LangGraph StateGraph
-│   │   │   ├── planner.py       # Task planner (+ memory injection)
-│   │   │   ├── reflector.py     # Outcome evaluator
-│   │   │   ├── summarizer.py    # Final report generator
-│   │   │   ├── repo_analyst.py  # Read-only code explorer
-│   │   │   ├── implementer.py   # Write-gated modifier
-│   │   │   ├── reviewer.py      # Exec-gated tester
-│   │   │   ├── base_agent.py    # Sub-agent base class
-│   │   │   └── prompts.py       # System prompts
-│   │   ├── tools/               # 6 tool implementations
-│   │   │   ├── base.py          # Abstract tool + ToolResult
-│   │   │   ├── registry.py      # Tool lookup
-│   │   │   ├── file_list.py     # Directory listing
-│   │   │   ├── code_search.py   # Regex code search
-│   │   │   ├── read_file.py     # File reader
-│   │   │   ├── write_patch.py   # Controlled file write
-│   │   │   ├── run_tests.py     # Test executor
-│   │   │   └── git_diff.py      # Git diff viewer
-│   │   ├── security/            # Safety layer
-│   │   │   └── permissions.py   # Whitelist, risk, approval
-│   │   ├── memory/              # Memory system
-│   │   │   ├── short_term.py    # AgentState, PlanStep
-│   │   │   ├── long_term.py     # ChromaDB vector store
-│   │   │   └── compressor.py    # Context compression
-│   │   ├── models/              # LLM abstraction
-│   │   │   ├── provider.py      # OpenAI/Anthropic/Hermes factory
-│   │   │   └── cache.py         # Prompt cache (Redis + memory)
-│   │   ├── audit/               # Audit logging
-│   │   │   └── logger.py        # Event recorder
-│   │   └── api/                 # HTTP layer
-│   │       ├── routes.py        # REST + SSE endpoints
-│   │       └── schemas.py       # Pydantic models
-│   └── tests/                   # Test suite (152 tests)
-│       ├── test_basic.py        # Health + config
-│       ├── test_tools.py        # 6 tools + registry
-│       ├── test_security.py     # Permissions + approval
-│       ├── test_audit.py        # Audit logging
-│       ├── test_agent.py        # Planner/Reflector/Graph
-│       ├── test_models.py       # Provider + cache
-│       ├── test_memory.py       # Short/long-term + compressor
-│       ├── test_multi_agent.py  # Sub-agents + orchestrator
-│       ├── test_long_term_memory.py # ChromaDB CRUD
-│       ├── test_api.py          # REST endpoints
-│       ├── test_demos.py        # Demo integration tests
-│       └── conftest.py          # Shared fixtures
-├── frontend/
-│   └── src/
-│       ├── App.tsx / App.css    # Main layout + dark theme
-│       ├── hooks/useSSE.ts      # SSE streaming hook
-│       ├── components/          # 6 UI components
-│       └── types/index.ts       # TypeScript types
-├── demos/                       # 3 reproducible demos
-│   ├── demo1_fix_typo/
-│   ├── demo2_add_docstring/
-│   └── demo3_refactor/
-├── docker-compose.yml           # 6-service orchestration
-├── .env.example                 # All config options
-└── README.md
-```
-
-## Testing
-
-```bash
-cd backend
-python -m pytest tests/ -v
-
-# 152 tests covering:
-#   - 6 tools + path traversal prevention
-#   - Security whitelist + risk classification + approval flow
-#   - Audit logging (event recording, truncation, limits)
-#   - LangGraph graph compilation + routing logic
-#   - Planner/Reflector/Summarizer (LLM + fallback modes)
-#   - Model provider factory (3 providers + caching)
-#   - Prompt cache (hit/miss/invalidation)
-#   - Short-term memory (AgentState, PlanStep)
-#   - Long-term memory (ChromaDB CRUD, search, fallback)
-#   - Context compression (token estimation, threshold trigger)
-#   - Multi-agent orchestration (analyst/implementer/reviewer)
-#   - Tool isolation (no agent has all 6 tools)
-#   - REST API (task CRUD, approval, error handling)
-#   - Memory retrieval injection (Planner + Orchestrator)
-#   - 3 demo integration tests (end-to-end)
-```
-
-## Limitations & Risks
-
-- **Model dependency**: Agent code-change quality is bounded by the underlying LLM. Fallback mode demonstrates the pipeline but doesn't actually modify code.
-- **Safety**: Path traversal is blocked; write/exec require approval. However, `write_patch` is only safe if the LLM output is correct — always review patches before approving.
-- **Cost**: Each agent loop calls the LLM. Set `MAX_ITERATIONS` conservatively for paid APIs.
-- **Determinism**: LLM outputs are non-deterministic. Same task may produce different plans.
-- **Local-only**: Designed for single-user local/dev use. Not hardened for multi-tenant production.
-- **ChromaDB embedding**: Uses local `all-MiniLM-L6-v2` model (first run downloads ~80MB). Falls back to keyword search if unavailable.
-- **SSE (Server-Sent Events)**: Simpler than WebSockets but unidirectional. The UI polls for task completion; real approval flow requires the SSE connection to remain open.
-
-## License
+## 许可证
 
 MIT

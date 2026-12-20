@@ -24,6 +24,9 @@ class ReadFileTool(BaseTool):
     async def execute(self, **kwargs: Any) -> ToolResult:
         # file_path already resolved by base.run()
         full_path: str = kwargs.get("file_path", "")
+        target = os.path.relpath(full_path, self.workspace_root)
+        if self.candidates and target in self.candidates:
+            full_path = self._resolve_path(self.candidates[target])
         offset: int = int(kwargs.get("offset", 1))
         limit: int = int(kwargs.get("limit", 200))
 
@@ -52,6 +55,7 @@ class ReadFileTool(BaseTool):
             tool_name=self.name,
             success=True,
             data={
+                "target_file": target,
                 "file": os.path.relpath(full_path, self.workspace_root),
                 "total_lines": total_lines,
                 "offset": offset,

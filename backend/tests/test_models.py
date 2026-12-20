@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-import pytest
+import json
+import time
+from unittest.mock import AsyncMock
 
-from app.config import ModelProvider
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from app.config import ModelProvider, Settings, get_settings
+from app.models import cache
 from app.models.provider import (
+    ModelNotConfigured,
     _create_anthropic_model,
     _create_hermes_model,
     _create_openai_model,
@@ -13,6 +21,7 @@ from app.models.provider import (
     reset_model_cache,
 )
 from app.models.cache import get_cached, invalidate_prefix, set_cached
+from app.tools.file_list import ListFilesTool
 
 
 # ── Model Provider ─────────────────────────────────────────
@@ -37,7 +46,6 @@ class TestModelProvider:
         assert isinstance(model, BaseChatModel)
 
     def test_get_model_caches(self, monkeypatch):
-        from app.config import get_settings
         monkeypatch.setattr(get_settings(), "model_api_key", "sk-test")
         reset_model_cache()
         m1 = get_model()
@@ -45,7 +53,6 @@ class TestModelProvider:
         assert m1 is m2
 
     def test_reset_model_cache(self, monkeypatch):
-        from app.config import get_settings
         monkeypatch.setattr(get_settings(), "model_api_key", "sk-test")
         reset_model_cache()
         m1 = get_model()
@@ -56,24 +63,84 @@ class TestModelProvider:
 
     def test_placeholder_key_raises(self, monkeypatch):
         """A cloud provider with a placeholder key must fail fast (no hang)."""
-        from app.config import get_settings
         monkeypatch.setattr(get_settings(), "model_api_key", "sk-your-api-key-here")
         reset_model_cache()
-        with pytest.raises(ValueError):
+        with pytest.raises(ModelNotConfigured):
             get_model()
 
-    def test_invalid_provider_raises(self, monkeypatch):
-        from app.config import get_settings
-        monkeypatch.setattr(get_settings(), "model_provider", "invalid_provider")
-        reset_model_cache()
-        # The invalid_provider string won't match any ModelProvider enum
-        # so get_settings will fail on validation. We test the factory fallback instead.
-        monkeypatch.undo()
+    def test_invalid_provider_raises(self):
+        with pytest.raises(ValidationError, match="model_provider"):
+            Settings(_env_file=None, model_provider="invalid_provider")
+
+    @pytest.mark.parametrize("provider", list(ModelProvider))
+    @pytest.mark.asyncio
+    async def test_tool_request_reaches_transport(self, provider, test_settings, monkeypatch, tmp_path):
+        """Exercise the actual SDK signature, replacing only HTTP transport."""
+        test_settings.model_provider = provider
+        test_settings.model_api_key = "fixture"
+        requests = []
+
+        async def respond(self, request, **kwargs):
+            requests.append(json.loads(request.content))
+            if provider == ModelProvider.ANTHROPIC:
+                payload = {
+                    "id": "msg_1", "model": "demo", "role": "assistant", "type": "message",
+                    "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                }
+            else:
+                payload = {
+                    "id": "msg_2", "model": "demo", "object": "chat.completion", "created": 1,
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": "ok"}}],
+                }
+            return httpx.Response(200, request=request, json=payload)
+
+        monkeypatch.setattr(httpx.AsyncClient, "send", respond)
+        model = get_model().bind_tools([ListFilesTool(str(tmp_path)).to_openai_function()])
+        response = await model.ainvoke("List files")
+        assert response.content == "ok"
+        assert len(requests) == 1
+        assert "list_files" in str(requests[0]["tools"])
+        assert "request_timeout" not in requests[0]
 
 
 # ── Prompt Cache ───────────────────────────────────────────
 
 class TestPromptCache:
+    @pytest.mark.asyncio
+    async def test_redis_recovery_drops_stale_fallback(self, monkeypatch):
+        await set_cached("plan", "input", "old")
+        redis = AsyncMock()
+        redis.get.return_value = "fresh"
+        monkeypatch.setattr(cache, "_get_redis", AsyncMock(return_value=redis))
+        assert await get_cached("plan", "input") == "fresh"
+        redis.__aexit__.assert_awaited_once()
+        redis.get.side_effect = ConnectionError("offline")
+        assert await get_cached("plan", "input") is None
+
+    @pytest.mark.asyncio
+    async def test_memory_expiry(self, monkeypatch, test_settings):
+        test_settings.prompt_cache_ttl_seconds = 10
+        monkeypatch.setattr(time, "time", lambda: 100)
+        await set_cached("plan", "input", "answer")
+        assert await get_cached("plan", "input") == "answer"
+        monkeypatch.setattr(time, "time", lambda: 110)
+        assert await get_cached("plan", "input") is None
+        assert not cache._memory_cache
+
+    @pytest.mark.asyncio
+    async def test_memory_capacity(self, monkeypatch):
+        monkeypatch.setattr(cache, "MAX_CACHE_ENTRIES", 2)
+        for name in ("one", "two", "one", "three"):
+            await set_cached("plan", name, name)
+        assert await get_cached("plan", "two") is None
+        assert await get_cached("plan", "one") == "one"
+        assert await get_cached("plan", "three") == "three"
+        await set_cached("plan", "big", "x" * (cache.MAX_CACHE_VALUE_CHARS + 1))
+        assert await get_cached("plan", "big") is None
+        assert len(cache._memory_cache) == 2
+
     @pytest.mark.asyncio
     async def test_cache_miss_then_hit(self):
         await invalidate_prefix("test")

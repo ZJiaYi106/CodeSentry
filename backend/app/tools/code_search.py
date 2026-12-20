@@ -48,7 +48,10 @@ class SearchCodeTool(BaseTool):
         searched = 0
 
         for root, dirs, files in os.walk(full_path):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith(".") and d not in ("node_modules", "venv", "__pycache__")
+            ]
             rel_root = os.path.relpath(root, self.workspace_root)
 
             for fname in sorted(files):
@@ -56,7 +59,7 @@ class SearchCodeTool(BaseTool):
                     continue
                 fpath = os.path.join(root, fname)
                 try:
-                    if os.path.getsize(fpath) > 1_000_000:
+                    if os.path.islink(fpath) or os.path.getsize(fpath) > 1_000_000:
                         continue
                 except OSError:
                     continue

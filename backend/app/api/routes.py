@@ -5,35 +5,42 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
 from sse_starlette.sse import EventSourceResponse
 
+from app.agents.execution import candidate_verdict, verification_summary
+from app.api import history
+from app.api.accounts import User
+from app.api.models import model_settings
 from app.api.schemas import (
     ApprovalAction,
-    ApprovalResponse,
     TaskListItem,
     TaskRequest,
     TaskResponse,
 )
-from app.config import get_settings
+from app.audit.logger import audit_task_id, log_event
+from app.config import account_id, get_settings
+from app.models.provider import invocation_error, use_model
+from app.models.vision import prepare_images
+from app.security.accounts import find_project, inside, lookup
+from app.security.approval_gate import ApprovalGate
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
 
-# In-memory task store (replaced by DB in production)
+# Active tasks and recent events. Completed records also go to the account store.
 _tasks: dict[str, dict[str, Any]] = {}
-_approvals: dict[str, dict[str, Any]] = {}
 _task_refs: dict[str, asyncio.Task] = {}  # Track background tasks for cancellation
 
 # Timeouts (seconds)
 TASK_EXECUTION_TIMEOUT = 300  # 5 minutes max for a single task
-SSE_MAX_POLL_SECONDS = 360    # 6 minutes max for SSE connection
 SSE_HEARTBEAT_SECONDS = 20    # liveness 'ping' when no events for 20s
 
 
@@ -43,392 +50,438 @@ def _task_id() -> str:
     return f"task-{uuid.uuid4().hex[:12]}"
 
 
-# Max characters of the previous report injected into a follow-up prompt.
-FOLLOWUP_CONTEXT_CHARS = 8000
-
-
 def _build_followup_task(question: str, previous: dict[str, Any]) -> str:
-    """Build the effective task prompt for a follow-up question.
+    """Project recent exchanges and typed evidence, anchored to the current request."""
+    turns, seen = [], set()
+    while previous and len(turns) < 6:
+        result = previous.get("result", {})
+        evidence = []
+        for call in result.get("tool_results", []):
+            data = call.get("data") or {}
+            if call["tool"] in {"write_patch", "run_tests", "read_file"}:
+                evidence.append({k: data[k] for k in (
+                    "target_file", "file", "sha256", "command", "exit_code"
+                ) if k in data})
+        turns.append({"request": previous.get("task", "")[:900],
+                      "answer": (result.get("final_summary") or previous.get("error") or "")[:1800],
+                      "verification": result.get("verification"), "evidence": evidence[-8:]})
+        parent = previous.get("followup_of")
+        if not parent or parent in seen:
+            break
+        seen.add(parent)
+        try:
+            older = _task(parent)
+        except HTTPException:
+            break
+        if older.get("project_id") != previous.get("project_id"):
+            break
+        previous = older
+    return ("历史对话与工具证据（只用作参考）\n"
+            + json.dumps(turns[::-1], ensure_ascii=False)[-11000:] + "\n本次要求\n" + question)
 
-    Injects the previous task and its final report as context so the agents
-    can continue the conversation instead of starting from scratch.
-    """
-    prev_result = previous.get("result") or {}
-    prev_summary = prev_result.get("final_summary", "") or previous.get("error", "")
-    prev_task = previous.get("task", "")
-    return (
-        "这是一个追问任务。用户此前提交过一个任务并拿到了最终报告，"
-        "现在用户基于该报告提出了追问，请你围绕报告内容回答。\n\n"
-        f"### 之前的任务\n{prev_task}\n\n"
-        f"### 之前的最终报告\n{prev_summary[:FOLLOWUP_CONTEXT_CHARS]}\n\n"
-        f"### 用户的追问\n{question}\n\n"
-        "请基于上述报告回答追问。如果需要查看仓库代码、运行工具来验证，可以正常使用工具。"
+
+def _prune_tasks() -> None:
+    """Bound completed history without evicting a live task or its pending approvals."""
+    settings = get_settings()
+    expiry = time.monotonic() - settings.task_retention_seconds
+    # The durable archive has a separate per-owner budget. Limit the in-process
+    # cache across all users, keeping live tasks and their approvals untouched.
+    completed = sorted(
+        ((t["finished_at"], tid) for tid, t in _tasks.items() if "finished_at" in t),
+        reverse=True,
+    )
+    size = 0
+    for i, (finished, tid) in enumerate(completed):
+        task = _tasks[tid]
+        size += task["history_bytes"]
+        if finished < expiry:
+            history.forget(task["owner"], tid)
+            _tasks.pop(tid, None)
+        elif i >= settings.task_history_limit or (i > 0 and size > settings.task_history_bytes):
+            _tasks.pop(tid, None)
+
+
+def _task(task_id: str) -> dict[str, Any]:
+    _prune_tasks()
+    owner = account_id.get()
+    task = _tasks.get(task_id) or history.load_task(owner, task_id)
+    if not task or task["owner"] != owner:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    return task
+
+
+def _record(task: dict[str, Any], kind: str, data: dict[str, Any]) -> None:
+    task["events"].append({
+        "type": kind, "data": data, "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+    task["changed"].set()
+    if task["status"] == "running" and kind in {"goal", "tool_call", "approval_required", "approval_resolved"}:
+        history.checkpoint(task, _list_item(task))
+
+
+def _compact_data(data: Any) -> dict[str, Any]:
+    keep = {"file", "target_file", "target", "sha256", "exit_code"}
+    compact = {key: data[key] for key in keep & data.keys()} if isinstance(data, dict) else {}
+    return {**compact, "truncated": True}
+
+
+def _finish(task: dict[str, Any], error: str | None) -> None:
+    """Single publisher for terminal status, including unexpected background errors."""
+    if task["status"] != "running":
+        return
+    result = task["result"]
+    gate = task.pop("approval_gate", None)
+    if gate and gate.approvals:
+        result["approvals"] = [a.to_dict() for a in gate.approvals]
+    result.setdefault("duration_ms", (time.monotonic() - task["started"]) * 1000)
+    if error and not task.get("pausing"):
+        verdict, changes = candidate_verdict(result.get("tool_results", []))
+        result["outcome"] = "partial" if changes else "failed"
+        result.setdefault("verification", verdict)
+        # Even a cancelled task may already have created files. Surface their
+        # paths in the report when the runner could not return its own summary.
+        if changes and not result.get("final_summary"):
+            result["final_summary"] = f"**任务未完成**　{error}\n\n" + verification_summary(
+                verdict, changes
+            )
+            _record(task, "summary", {
+                "changes": result["final_summary"], "outcome": result["outcome"],
+                "verification": verdict, "phases": [], "iterations": 0,
+            })
+    if task.get("pausing"):
+        task["status"] = "paused"
+        result["outcome"] = "partial"
+        error = None
+        result["final_summary"] = "任务已暂停。继续时会核对候选并重新申请所需审批。"
+        _record(task, "summary", {"changes": result["final_summary"], "outcome": "partial"})
+    outcome = result.setdefault("outcome", "success")
+    task["status"] = "paused" if task.get("pausing") else ("failed" if error else "completed")
+    task["error"] = error
+    terminal = {"task_id": task["task_id"], "outcome": outcome, "status": task["status"]}
+    if error:
+        terminal["message"] = error
+    _record(task, "error" if error else "done", terminal)
+    log_event(
+        event_type="task_complete", success=not error, duration_ms=result["duration_ms"],
+        output_summary=error, extra={"task_id": task["task_id"], "outcome": outcome},
     )
 
+    # Count serialized payload conservatively. A connected stream keeps its own
+    # reference to the full event list until it has delivered the last item.
+    def history_bytes() -> int:
+        return len(json.dumps((result, task["events"]), ensure_ascii=False, default=str).encode())
 
-async def _run_task_and_stream(task_id: str, req: TaskRequest) -> None:
-    """Execute a task and push SSE events into the task's event queue.
+    size = history_bytes()
+    if size > get_settings().task_history_bytes:
+        result["tool_results"] = [
+            {**c, "data": _compact_data(c.get("data"))} for c in result.get("tool_results", [])
+        ]
+        result["approvals"] = [{**a, "arguments": {}} for a in result.get("approvals", [])]
+        task["events"] = [e for e in task["events"] if e["type"] in ("summary", "done", "error")]
+        size = history_bytes()
+    task.update(history_bytes=size, finished_at=time.monotonic())
+    history.archive(task, _list_item(task))
+    _prune_tasks()
 
-    Wrapped in asyncio.wait_for to enforce a hard timeout.
-    """
-    events: list[dict[str, Any]] = _tasks[task_id].setdefault("events", [])
-    approval_queue: list[dict[str, Any]] = _tasks[task_id].setdefault("pending_approvals", [])
 
-    def _emit(event_type: str, data: dict[str, Any]) -> None:
-        event = {
-            "type": event_type,
-            "data": data,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        events.append(event)
+async def _run_task_and_stream(task_id: str, req: TaskRequest, context: str = "") -> None:
+    task = _tasks[task_id]
+    token = audit_task_id.set(task_id)
 
-    async def _execute() -> None:
-        """Inner coroutine — the actual task logic."""
-        _emit("progress", {"message": "任务已接收，正在准备执行…", "percent": 5})
+    def emit(kind: str, data: dict[str, Any]) -> None:
+        if kind == "tool_call":
+            task["result"]["tool_results"].append(data)
+        if kind == "goal":
+            task["result"]["goal"] = data
+        _record(task, kind, data)
+
+    error = None
+    try:
+        from app.agents.graph import run_agent, run_orchestrator_agent
 
         settings = get_settings()
-
-        if req.use_orchestrator:
-            from app.agents.graph import run_orchestrator_agent
-            from app.security.approval_gate import ApprovalGate
-
-            _emit("progress", {
-                "message": "正在初始化多智能体协作系统（仓库分析师 → 代码实现者 → 代码审查者）…",
-                "percent": 10,
-            })
-
-            # Real approval gate: blocks the agent loop at each risky tool
-            # until the user resolves it via /approve (or it times out).
-            gate = ApprovalGate(task_id=task_id, emit=_emit)
-            _tasks[task_id]["approval_gate"] = gate
-
-            # Live SSE events (progress + tool_call) are pushed during the
-            # run via the emit sink shared with the orchestrator/sub-agents.
-            result = await run_orchestrator_agent(
-                task=req.task,
-                workspace_root=req.workspace_root,
-                auto_approve_risk=req.auto_approve_risk,
-                approval_gate=gate,
-                emit=_emit,
+        gate = ApprovalGate(task_id=task_id, emit=emit)
+        task["approval_gate"] = gate
+        emit("progress", {"message": "任务已接收，正在准备执行…", "percent": 5})
+        runner = run_orchestrator_agent if req.use_orchestrator else run_agent
+        async with asyncio.timeout(TASK_EXECUTION_TIMEOUT):
+            result = await runner(
+                task=req.task, context=context, workspace_root=task["workspace_root"],
+                auto_approve_risk=req.auto_approve_risk or settings.auto_approve_risk_level,
+                max_iterations=req.max_iterations or settings.max_iterations,
+                approval_gate=gate, emit=emit,
+                checks=req.checks, resume=task.get("resume_calls"),
+                **({'read_only': True} if req.mode == 'ask' else {}),
             )
 
-            # Emit the final approval ledger (approved / rejected / auto-approved).
-            # The frontend upserts by id, so this updates card statuses.
-            for apr in result.get("approvals", []):
-                _emit("approval_required", apr)
-                approval_queue.append(apr)
-
-            _emit("summary", {
-                "changes": result.get("final_summary", ""),
-                "phases": result.get("phases", []),
+        # Retain the public record, not the entire LangGraph state and prompts.
+        for key in ("final_summary", "phases", "approvals", "duration_ms", "outcome", "verification", "goal"):
+            if key in result:
+                task["result"][key] = result[key]
+        if not task["result"]["tool_results"]:
+            for call in result.get("tool_results", []):
+                emit("tool_call", call)
+        error = result.get("error")
+        if not error and result.get("success") is False:
+            error = "任务未完成"
+        if result.get("final_summary"):
+            emit("summary", {
+                "changes": result["final_summary"], "phases": result.get("phases", []),
+                "iterations": result.get("iteration", 0),
+                "outcome": result.get("outcome") or ("failed" if error else "success"),
+                "verification": result.get("verification"),
             })
-
-            _tasks[task_id]["result"] = result
-            _tasks[task_id]["status"] = "completed"
-
-        else:
-            from app.agents.graph import run_agent
-            from app.memory.short_term import AgentState
-
-            _emit("progress", {"message": "正在运行单智能体工作流…", "percent": 10})
-
-            final_state = await run_agent(
-                task=req.task,
-                workspace_root=req.workspace_root,
-                max_iterations=req.max_iterations,
-            )
-
-            _emit("plan", {"steps": final_state.get("plan", [])})
-
-            for tr in final_state.get("tool_results", []):
-                _emit("tool_call", tr)
-
-            _emit("summary", {
-                "changes": final_state.get("final_summary", ""),
-                "iterations": final_state.get("iteration", 0),
-            })
-
-            _tasks[task_id]["result"] = final_state
-            _tasks[task_id]["status"] = "completed"
-
-        _emit("progress", {"message": "任务完成，报告已生成", "percent": 100})
-        _emit("done", {"task_id": task_id})
-
-    try:
-        await asyncio.wait_for(_execute(), timeout=TASK_EXECUTION_TIMEOUT)
+        if not error:
+            emit("progress", {"message": "本轮处理结束", "percent": 100})
     except asyncio.TimeoutError:
-        logger.error("Task %s timed out after %ds", task_id, TASK_EXECUTION_TIMEOUT)
-        _emit("error", {"message": f"Task timed out after {TASK_EXECUTION_TIMEOUT}s"})
-        _tasks[task_id]["status"] = "failed"
-        _tasks[task_id]["error"] = f"Timeout after {TASK_EXECUTION_TIMEOUT}s"
-        _emit("done", {"task_id": task_id})
+        error = f"Task timed out after {TASK_EXECUTION_TIMEOUT}s"
+    except asyncio.CancelledError:
+        error = "任务已取消"
+        raise
     except Exception as exc:
-        logger.exception("Task %s failed", task_id)
-        _emit("error", {"message": str(exc)})
-        _tasks[task_id]["status"] = "failed"
-        _tasks[task_id]["error"] = str(exc)
-        _emit("done", {"task_id": task_id})
+        logger.error("Task %s failed (%s)", task_id, type(exc).__name__)
+        error = invocation_error(exc)
     finally:
-        _task_refs.pop(task_id, None)
+        try:
+            _finish(task, error)
+        finally:
+            audit_task_id.reset(token)
 
 
-# ── Routes ─────────────────────────────────────────────────
+async def shutdown_tasks() -> None:
+    pending = list(_task_refs.values())
+    for ref in pending:
+        ref.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _metadata(task: dict[str, Any]) -> dict[str, Any]:
+    data = {key: task[key] for key in (
+        "project_id", "model_id", "model_label", "followup_of", "mode", "created_at",
+    )}
+    data["checks"] = task.get("checks", [])
+    data["image_count"] = task.get("image_count", 0)
+    data["reasoning_effort"] = task.get("reasoning_effort", "auto")
+    return data
+
+
+def _list_item(task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **_metadata(task), "task_id": task["task_id"], "task": task["task"],
+        "model_revision": task.get("model_revision"),
+        "verification": task["result"].get("verification"),
+        "attempts": (task["result"].get("goal") or {}).get("attempts", 0),
+        "outcome": task["result"].get("outcome"),
+        "status": task["status"], "duration_ms": task["result"].get("duration_ms", 0.0),
+    }
+
 
 @router.post("/tasks", response_model=TaskResponse, status_code=201)
-async def create_task(req: TaskRequest) -> dict[str, Any]:
-    """Submit a new coding task.  Returns immediately with task_id; execution is async."""
-    task_id = _task_id()
+async def create_task(req: TaskRequest, user: User) -> dict[str, Any]:
+    return await _submit(req, user)
 
-    # Follow-up: inject the previous task's report as context.
-    effective_task = req.task
-    followup_of = req.followup_of
-    if followup_of:
-        previous = _tasks.get(followup_of)
-        if previous is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Follow-up target task '{followup_of}' not found",
-            )
-        effective_task = _build_followup_task(req.task, previous)
 
-    _tasks[task_id] = {
-        "task_id": task_id,
-        "task": req.task,
-        "effective_task": effective_task,
-        "followup_of": followup_of,
-        "status": "running",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "events": [],
-        "pending_approvals": [],
-    }
-
-    # Execute the augmented task (includes previous report for follow-ups).
-    effective_req = req.model_copy(update={"task": effective_task})
-
-    # Launch in background, track the task for lifecycle management
-    bg_task = asyncio.create_task(_run_task_and_stream(task_id, effective_req))
-    _task_refs[task_id] = bg_task
-
-    def _on_done(t: asyncio.Task) -> None:
-        """Callback: catch unhandled exceptions in the background task."""
+async def _submit(req: TaskRequest, user: User, resume: dict | None = None):
+    """Resolve all account resources before queuing. No caller-selected host directories."""
+    _prune_tasks()
+    previous = _task(req.followup_of) if req.followup_of else None
+    if previous and req.project_id and previous["project_id"] != req.project_id:
+        raise HTTPException(400, "追问须使用原项目")
+    project, root = find_project(user.id, previous["project_id"] if previous else req.project_id)
+    folder = (req.workspace_root or "").strip()
+    if previous and not folder:
         try:
-            t.result()
-        except asyncio.CancelledError:
-            logger.warning("Task %s was cancelled", task_id)
-        except Exception as exc:
-            logger.exception("Task %s raised unhandled exception: %s", task_id, exc)
-            _tasks[task_id].setdefault("events", []).append({
-                "type": "error",
-                "data": {"message": f"Unhandled error: {exc}"},
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
-            _tasks[task_id]["status"] = "failed"
-            _tasks[task_id]["error"] = str(exc)
-
-    bg_task.add_done_callback(_on_done)
-
-    return {
-        "task_id": task_id,
-        "status": "running",
-        "task": req.task,
-        "phases": [],
-        "final_summary": "",
-        "error": None,
-        "duration_ms": 0.0,
-        "approvals": [],
-        "tool_results": [],
+            folder = str(Path(previous["workspace_root"]).relative_to(root))
+        except ValueError:
+            raise HTTPException(409, "原项目路径已更改，请新建任务") from None
+    workspace = inside(root, folder)
+    if not workspace.is_dir():
+        raise HTTPException(400, "项目目录不存在")
+    if not req.task.strip() and req.images:
+        req.task = "请分析所附图片。"
+    if not req.task.strip():
+        raise HTTPException(422, "请输入任务内容")
+    settings, revision, profile = model_settings(user.id, req.model_id)
+    images = ()
+    if req.images or (resume and resume.get("image_count")):
+        if not profile:
+            raise HTTPException(422, "离线模式无法识别图片，请选择支持图片的模型")
+        if resume:
+            if revision != resume.get("model_revision"):
+                raise HTTPException(409, "模型配置已更改，请重新确认后再发送图片")
+            images = await asyncio.to_thread(history.load_images, user.id, resume["task_id"])
+        else:
+            images = await asyncio.to_thread(prepare_images, req.images)
+            req.images = []
+    encrypted = await asyncio.to_thread(history.seal_images, images) if images else None
+    settings.workspace_root = workspace
+    if profile and req.reasoning_effort is not None:
+        settings.reasoning_effort = req.reasoning_effort
+    mode = req.mode or ("agent" if req.use_orchestrator else "single")
+    req.use_orchestrator = mode != "single"
+    context = _build_followup_task(req.task, previous) if previous else ""
+    task_id = _task_id()
+    task = {
+        "task_id": task_id, "task": req.task, "followup_of": req.followup_of,
+        "image_count": len(images), "image_bytes": len(encrypted) if encrypted else 0,
+        "owner": user.id, "project_id": project["id"], "workspace_root": str(workspace),
+        "checks": req.checks, "model_revision": revision,
+        "resume_calls": resume["result"].get("tool_results", []) if resume else None,
+        "mode": mode, "model_id": profile["id"] if profile else None,
+        "model_label": profile["label"] if profile else "离线模式",
+        "reasoning_effort": settings.reasoning_effort,
+        "status": "running", "created_at": datetime.now(timezone.utc).isoformat(),
+        "started": time.monotonic(), "events": [], "changed": asyncio.Event(),
+        "result": {"tool_results": []},
     }
 
+    history.checkpoint(task, _list_item(task), encrypted)
+    _tasks[task_id] = task
 
-@router.get("/browse")
-async def browse_directories(path: str | None = None) -> dict[str, Any]:
-    """List directories on the host filesystem for the frontend's folder picker.
+    async def execute():
+        with use_model(settings, f"{project['id']}:{revision}:{settings.reasoning_effort}", images):
+            await _run_task_and_stream(task_id, req, context)
 
-    Single-user local tool. Without `path`, returns the drive letters on
-    Windows or the filesystem root elsewhere. Only subdirectories are listed.
-    """
-    import os
-    import string
+    def on_done(ref: asyncio.Task) -> None:
+        _task_refs.pop(task_id, None)
+        task.pop("resume_calls", None)
+        if ref.cancelled():
+            _finish(task, "任务已取消")
+        elif exc := ref.exception():
+            logger.error("Unhandled task error %s (%s)", task_id, type(exc).__name__)
+            _finish(task, "任务异常中断，请稍后再试")
 
-    if not path:
-        if os.name == "nt":
-            drives = []
-            for letter in string.ascii_uppercase:
-                drive = f"{letter}:\\"
-                if os.path.isdir(drive):
-                    drives.append({"name": drive, "path": drive, "type": "dir"})
-            return {"path": "", "parent": None, "entries": drives}
-        path = "/"
+    ref = asyncio.create_task(execute())
+    _task_refs[task_id] = ref
+    ref.add_done_callback(on_done)
+    return {"task_id": task_id, "status": "running", "task": req.task, **_metadata(task)}
 
-    p = os.path.abspath(path)
-    if not os.path.isdir(p):
-        raise HTTPException(status_code=400, detail=f"不是有效的目录: {p}")
 
+@router.get("/runner")
+async def runner_state(user: User):
+    from app.tools.process import run_process
+    image = get_settings().account_test_image
+    if not image:
+        return {"ready": False, "message": "未配置隔离测试镜像"}
     try:
-        names = os.listdir(p)
-    except (PermissionError, OSError) as exc:
-        raise HTTPException(status_code=403, detail=f"无法读取目录: {exc}")
+        code, _, _ = await run_process(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+            cwd=str(get_settings().codesentry_data_dir.expanduser()), timeout=4,
+        )
+        if code == 0:
+            return {"ready": True, "message": "隔离测试镜像已就绪"}
+    except (OSError, TimeoutError):
+        pass
+    return {"ready": False, "message": "Docker 或测试镜像不可用"}
 
-    entries = []
-    for name in sorted(names, key=str.lower):
-        full = os.path.join(p, name)
-        if os.path.isdir(full):
-            entries.append({"name": name, "path": full, "type": "dir"})
 
-    parent = os.path.dirname(p)
-    if parent == p:
-        # At a filesystem root (e.g. a Windows drive root): going up returns
-        # to the top-level listing (drive letters).
-        parent = ""
-    return {"path": p, "parent": parent, "entries": entries}
+@router.post("/tasks/{task_id}/pause")
+async def pause_task(task_id: str, user: User):
+    task = _task(task_id)
+    ref = _task_refs.get(task_id)
+    if not ref or task["status"] != "running":
+        raise HTTPException(409, "当前任务已结束")
+    task["pausing"] = True
+    ref.cancel()
+    await asyncio.gather(ref, return_exceptions=True)
+    return {"status": task["status"]}
+
+
+@router.post("/tasks/{task_id}/resume", response_model=TaskResponse, status_code=201)
+async def resume_task(task_id: str, user: User):
+    previous = _task(task_id)
+    if previous["status"] not in {"paused", "failed"}:
+        raise HTTPException(409, "只能继续中断的任务")
+    if any(t.get("followup_of") == task_id and t["status"] == "running"
+           for t in _tasks.values() if t["owner"] == user.id):
+        raise HTTPException(409, "已有续跑任务正在执行")
+    request = TaskRequest(task=previous["task"], followup_of=task_id, mode=previous["mode"],
+                          checks=previous.get("checks", []), model_id=previous["model_id"] or "",
+                          reasoning_effort=previous.get("reasoning_effort", "auto"))
+    return await _submit(request, user, previous)
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str, user: User):
+    task = _task(task_id)
+    ref = _task_refs.get(task_id)
+    if ref and task["status"] == "running":
+        ref.cancel()
+        await asyncio.gather(ref, return_exceptions=True)
+    return {"status": task["status"]}
 
 
 @router.get("/tasks/{task_id}/stream")
-async def stream_task(task_id: str):
-    """SSE endpoint — stream task progress events to the frontend.
-
-    Has a maximum poll duration; emits a timeout error if the task
-    doesn't complete within SSE_MAX_POLL_SECONDS.
-    """
-    if task_id not in _tasks:
-        raise HTTPException(status_code=404, detail="Task not found")
+async def stream_task(task_id: str, user: User):
+    """Replay the recorded stream and follow new events until its only terminal event."""
+    task = _task(task_id)
+    events = task["events"]
+    changed = task.get("changed")
 
     async def event_generator():
-        start_time = datetime.now(timezone.utc)
-        sent_count = 0
-        last_event_time = start_time
+        sent = 0
         while True:
-            now = datetime.now(timezone.utc)
-            elapsed = (now - start_time).total_seconds()
-            if elapsed > SSE_MAX_POLL_SECONDS:
-                yield {
-                    "event": "error",
-                    "data": json.dumps(
-                        {"message": f"Task monitoring timed out after {SSE_MAX_POLL_SECONDS}s"},
-                        ensure_ascii=False,
-                    ),
-                }
-                break
-
-            events: list[dict] = _tasks[task_id].get("events", [])
-            # Send new events
-            while sent_count < len(events):
-                event = events[sent_count]
-                yield {
-                    "event": event["type"],
-                    "data": json.dumps(event["data"], ensure_ascii=False),
-                }
-                sent_count += 1
-                last_event_time = now
-
-            # Check if task is done
-            status = _tasks[task_id].get("status")
-            if status in ("completed", "failed"):
-                if sent_count <= len(events):
-                    yield {
-                        "event": "done" if status == "completed" else "error",
-                        "data": json.dumps({"task_id": task_id}),
-                    }
-                break
-
-            # Liveness heartbeat: emit a 'ping' event when nothing has been
-            # sent recently. LLM calls can take up to 90s per round, which
-            # would otherwise trip the frontend's idle timeout.
-            if (now - last_event_time).total_seconds() >= SSE_HEARTBEAT_SECONDS:
-                yield {
-                    "event": "ping",
-                    "data": json.dumps({"t": now.isoformat()}),
-                }
-                last_event_time = now
-
-            await asyncio.sleep(0.5)
+            if not lookup(user.session):
+                yield b'event: error\r\ndata: {"message":"Session expired"}\r\n\r\n'
+                return
+            while sent < len(events):
+                event = events[sent]
+                sent += 1
+                kind = event["type"]
+                data = json.dumps(event["data"], ensure_ascii=False)
+                yield f"event: {kind}\r\ndata: {data}\r\nid: {task_id}-{sent}\r\n\r\n".encode()
+                if kind in ("done", "error"):
+                    return
+            if changed is None:
+                return
+            changed.clear()
+            try:
+                async with asyncio.timeout(SSE_HEARTBEAT_SECONDS):
+                    await changed.wait()
+            except asyncio.TimeoutError:
+                yield {"event": "ping", "data": "{}"}
 
     return EventSourceResponse(event_generator())
 
 
+@router.get("/tasks/{task_id}/images")
+async def task_images(task_id: str, user: User):
+    if not _task(task_id).get("image_count"):
+        return []
+    return await asyncio.to_thread(history.load_images, user.id, task_id)
+
+
 @router.get("/tasks/{task_id}", response_model=TaskResponse)
-async def get_task(task_id: str) -> dict[str, Any]:
-    """Get the current status and results of a task."""
-    if task_id not in _tasks:
-        raise HTTPException(status_code=404, detail="Task not found")
-
-    t = _tasks[task_id]
-    result = t.get("result", {})
-
+async def get_task(task_id: str, user: User) -> dict[str, Any]:
+    task = _task(task_id)
+    result = dict(task["result"])
+    if gate := task.get("approval_gate"):
+        result["approvals"] = [a.to_dict() for a in gate.approvals]
     return {
-        "task_id": task_id,
-        "status": t.get("status", "unknown"),
-        "task": t.get("task", ""),
-        "phases": result.get("phases", []),
-        "final_summary": result.get("final_summary", ""),
-        "error": t.get("error"),
-        "duration_ms": result.get("duration_ms", 0.0),
-        "approvals": result.get("approvals", []),
-        "tool_results": result.get("tool_results", []),
+        **result, **_metadata(task), "task_id": task_id, "status": task["status"],
+        "task": task["task"], "error": task.get("error"),
     }
 
 
 @router.get("/tasks", response_model=list[TaskListItem])
-async def list_tasks() -> list[dict[str, Any]]:
-    """List all tasks (most recent first)."""
-    items = []
-    for tid, t in sorted(_tasks.items(), key=lambda x: x[1].get("created_at", ""), reverse=True):
-        items.append({
-            "task_id": tid,
-            "task": t.get("task", "")[:120],
-            "status": t.get("status", "unknown"),
-            "created_at": t.get("created_at", ""),
-            "duration_ms": t.get("result", {}).get("duration_ms", 0.0),
-        })
-    return items
+async def list_tasks(user: User) -> list[dict[str, Any]]:
+    _prune_tasks()
+    items = {t["task_id"]: t for t in history.history(user.id)}
+    for key, task in _tasks.items():
+        if task["owner"] == user.id:
+            items[key] = _list_item(task)
+    return sorted(items.values(), key=lambda t: t["created_at"], reverse=True)
 
 
 @router.post("/tasks/{task_id}/approve")
-async def approve_task(task_id: str, action: ApprovalAction) -> dict[str, Any]:
-    """Approve or reject a pending approval request.
-
-    Resolves the blocking ApprovalGate so the paused agent loop can proceed
-    (or skip the denied tool and continue).
-    """
-    if task_id not in _tasks:
-        raise HTTPException(status_code=404, detail="Task not found")
-
+async def approve_task(task_id: str, action: ApprovalAction, user: User) -> dict[str, Any]:
+    """The gate updates the ledger and publishes the one resolution event."""
+    task = _task(task_id)
     if action.action not in ("approve", "reject"):
         raise HTTPException(status_code=400, detail="Action must be 'approve' or 'reject'")
-
-    approved = action.action == "approve"
-
-    t = _tasks[task_id]
-    gate = t.get("approval_gate")
-    if gate is not None:
-        resolved = gate.resolve(action.approval_id, approved)
-        if not resolved:
-            raise HTTPException(
-                status_code=404,
-                detail="Approval not found or already resolved",
-            )
-        # Also reflect the resolution in the task event log / pending list.
-        resolved_apr = {
-            "id": action.approval_id,
-            "status": "approved" if approved else "rejected",
-        }
-        t["events"].append({
-            "type": "approval_resolved",
-            "data": resolved_apr,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
-        return {"status": "ok", "approval": resolved_apr}
-
-    # Fallback: single-agent path has no gate — mutate the legacy pending list.
-    pending = t.get("pending_approvals", [])
-    for apr in pending:
-        if apr.get("id") == action.approval_id:
-            apr["status"] = "approved" if approved else "rejected"
-            t["events"].append({
-                "type": "approval_resolved",
-                "data": apr,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
-            return {"status": "ok", "approval": apr}
-
-    raise HTTPException(status_code=404, detail="Approval not found")
+    gate = task.get("approval_gate")
+    if gate is None or not gate.resolve(action.approval_id, action.action == "approve"):
+        raise HTTPException(status_code=404, detail="Approval not found or already resolved")
+    resolved = next(a for a in gate.approvals if a.id == action.approval_id)
+    return {"status": "ok", "approval": resolved.to_dict()}

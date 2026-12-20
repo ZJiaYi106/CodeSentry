@@ -16,11 +16,12 @@ import logging
 import os
 import threading
 import uuid
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
-from app.config import get_settings
+from app.config import account_id, get_settings
 
 logger = logging.getLogger("codesentry.memory.long_term")
 
@@ -28,6 +29,9 @@ logger = logging.getLogger("codesentry.memory.long_term")
 # DefaultEmbeddingFunction downloads its ~80MB model). Run them in a thread
 # with a hard timeout so a slow/unreachable network never stalls the pipeline.
 MEMORY_CALL_TIMEOUT = 120.0  # seconds
+MAX_FALLBACK_MEMORIES = 500
+MAX_FALLBACK_CHARS = 16_384
+MAX_FALLBACK_METADATA_CHARS = 4096
 
 # Serializes all ChromaDB calls so concurrent tasks don't spawn several
 # simultaneous model downloads that compete for bandwidth.
@@ -69,7 +73,6 @@ def _get_chroma_client():
             logger.info("ChromaDB connected at %s:%d", settings.chroma_host, settings.chroma_port)
         except Exception:
             # Fallback to in-memory / persistent local
-            import os
             persist_dir = os.path.join(os.path.dirname(__file__), "..", "..", "chroma_data")
             os.makedirs(persist_dir, exist_ok=True)
             _client = chromadb.PersistentClient(
@@ -113,24 +116,37 @@ COLLECTIONS = {
 }
 
 
+def _partition(name: str) -> str:
+    owner = account_id.get()
+    return f"cs_{owner}_{name}" if owner else name
+
+
+class _EmbeddingsDisabled(RuntimeError):
+    pass
+
+
 def _get_or_create_collection(name: str):
     """Get or create a named ChromaDB collection."""
-    client = _get_chroma_client()
     ef = _get_embedding_fn()
     if ef is None:
-        # Embeddings disabled/unavailable — fail fast so callers fall back
-        # to the keyword memory instead of blocking on a model download.
-        raise ValueError("ChromaDB embeddings disabled/unavailable")
+        # Offline mode must not even open the user's Chroma database.
+        raise _EmbeddingsDisabled
+    return _get_chroma_client().get_or_create_collection(
+        name=_partition(name), embedding_function=ef, metadata={"description": COLLECTIONS[name]}
+    )
 
-    try:
-        return client.get_collection(name=name, embedding_function=ef)
-    except Exception:
-        logger.info("Creating new ChromaDB collection: %s", name)
-        return client.create_collection(
-            name=name,
-            embedding_function=ef,
-            metadata={"description": COLLECTIONS.get(name, "")},
-        )
+
+_T = TypeVar("_T")
+
+
+async def _with_collection(name: str, operation: Callable[[Any], _T]) -> _T:
+    """Move both synchronous client initialization and collection I/O off the loop."""
+    def run() -> _T:
+        with _embedding_lock:
+            return operation(_get_or_create_collection(name))
+
+    async with asyncio.timeout(MEMORY_CALL_TIMEOUT):
+        return await asyncio.to_thread(run)
 
 
 # ── Public API ─────────────────────────────────────────────
@@ -167,34 +183,33 @@ async def store_memory(
         metadata=entry_metadata,
     )
 
-    try:
-        col = _get_or_create_collection(collection)
-
-        def _add() -> None:
-            with _embedding_lock:
-                col.add(
-                    ids=[entry.id],
-                    documents=[content],
-                    metadatas=[{
-                        **entry_metadata,
-                        "timestamp": entry.timestamp,
-                        "collection": collection,
-                    }],
-                )
-
-        await asyncio.wait_for(
-            asyncio.to_thread(_add), timeout=MEMORY_CALL_TIMEOUT
+    def _add(col: Any) -> None:
+        col.add(
+            ids=[entry.id],
+            documents=[content],
+            metadatas=[{**entry_metadata, "timestamp": entry.timestamp, "collection": collection}],
         )
+
+    try:
+        await _with_collection(collection, _add)
         logger.info(
             "MEMORY STORE | collection=%s id=%s content_len=%d",
             collection, entry.id, len(content),
         )
         return entry.id
+    except _EmbeddingsDisabled:
+        pass
     except Exception as exc:
-        logger.error("Failed to store memory: %s", exc)
-        # Store in memory as fallback
-        _fallback_memory.append(entry)
-        return entry.id
+        logger.warning("ChromaDB write failed, using memory: %s", exc)
+
+    entry.content = entry.content[:MAX_FALLBACK_CHARS]
+    if len(str(entry.metadata)) > MAX_FALLBACK_METADATA_CHARS:
+        # Retain workspace isolation even when a large file list must be dropped.
+        entry.metadata = {"workspace": entry.metadata.get("workspace"), "truncated": True}
+    entry.collection = _partition(collection)
+    _fallback_memory.append(entry)
+    del _fallback_memory[:-MAX_FALLBACK_MEMORIES]
+    return entry.id
 
 
 async def search_memories(
@@ -218,34 +233,23 @@ async def search_memories(
     if collection not in COLLECTIONS:
         raise ValueError(f"Unknown collection '{collection}'.")
 
-    # Search fallback memory too
+    if n_results < 1:
+        return []
+
     fallback_results = _search_fallback(query, collection, n_results, workspace_root)
 
+    def _query(col: Any) -> Any:
+        if not col.count():
+            return None
+        kwargs: dict[str, Any] = {"query_texts": [query], "n_results": n_results}
+        if workspace_root:
+            kwargs["where"] = {"workspace": {"$eq": workspace_root}}
+        return col.query(**kwargs)
+
     try:
-        col = _get_or_create_collection(collection)
-
-        def _count() -> int:
-            with _embedding_lock:
-                return col.count()
-
-        if await asyncio.wait_for(
-            asyncio.to_thread(_count), timeout=MEMORY_CALL_TIMEOUT
-        ) == 0:
+        results = await _with_collection(collection, _query)
+        if results is None:
             return fallback_results
-
-        def _query() -> Any:
-            with _embedding_lock:
-                kwargs: dict[str, Any] = {
-                    "query_texts": [query],
-                    "n_results": n_results,
-                }
-                if workspace_root:
-                    kwargs["where"] = {"workspace": {"$eq": workspace_root}}
-                return col.query(**kwargs)
-
-        results = await asyncio.wait_for(
-            asyncio.to_thread(_query), timeout=MEMORY_CALL_TIMEOUT
-        )
         entries = []
         ids = results.get("ids", [[]])[0]
         docs = results.get("documents", [[]])[0]
@@ -261,11 +265,12 @@ async def search_memories(
             })
 
         logger.info(
-            "MEMORY SEARCH | collection=%s query='%s...' results=%d",
-            collection, query[:60], len(entries),
+            "MEMORY SEARCH | collection=%s results=%d", collection, len(entries),
         )
-        return entries + fallback_results
+        return (entries + fallback_results)[:n_results]
 
+    except _EmbeddingsDisabled:
+        return fallback_results
     except Exception as exc:
         logger.warning("ChromaDB search failed, using fallback: %s", exc)
         return fallback_results
@@ -277,50 +282,28 @@ async def extract_and_store_insights(
     files_involved: list[str] | None = None,
     workspace_root: str | None = None,
 ) -> list[str]:
-    """After a task completes, extract key insights and store them.
-
-    Called by the Orchestrator after phase 4 (Done).
-
-    Returns list of stored memory IDs.
-    """
+    """Record changes the orchestrator has verified, returning the stored IDs."""
+    if not files_involved:
+        return []
     ids: list[str] = []
+    files = ",".join(files_involved)
 
     # Store as a fix pattern
     task_lower = task.lower()
-    if any(kw in task_lower for kw in ("fix", "bug", "error", "issue", "broken")):
-        meta = {"task_type": "bug_fix", "source": "auto_extracted"}
-        if files_involved:
-            meta["files"] = ",".join(files_involved)
+    if any(kw in task_lower for kw in ("fix", "bug", "error", "issue", "broken", "修复", "修正")):
         ids.append(await store_memory(
             content=f"Task: {task}\n\nResolution:\n{final_summary[:2000]}",
             collection="fix_patterns",
-            metadata=meta,
+            metadata={"task_type": "bug_fix", "source": "auto_extracted", "files": files},
             workspace_root=workspace_root,
         ))
 
-    # Store project conventions (if any files were involved)
-    if files_involved:
-        ids.append(await store_memory(
-            content=f"Files modified: {', '.join(files_involved)}\nTask: {task}\nSummary: {final_summary[:1000]}",
-            collection="project_conventions",
-            metadata={
-                "task_type": "code_change",
-                "files": ",".join(files_involved),
-                "source": "auto_extracted",
-            },
-            workspace_root=workspace_root,
-        ))
-    else:
-        # Store even without specific files — general task experience
-        ids.append(await store_memory(
-            content=f"Task: {task}\nSummary: {final_summary[:1000]}",
-            collection="project_conventions",
-            metadata={
-                "task_type": "general",
-                "source": "auto_extracted",
-            },
-            workspace_root=workspace_root,
-        ))
+    ids.append(await store_memory(
+        content=f"Files modified: {', '.join(files_involved)}\nTask: {task}\nSummary: {final_summary[:1000]}",
+        collection="project_conventions",
+        metadata={"task_type": "code_change", "files": files, "source": "auto_extracted"},
+        workspace_root=workspace_root,
+    ))
 
     logger.info("MEMORY EXTRACT | stored %d insights for task", len(ids))
     return ids
@@ -330,37 +313,46 @@ async def get_collection_stats() -> dict[str, int]:
     """Return the count of entries in each collection."""
     stats = {}
     for name in COLLECTIONS:
+        stats[name] = sum(m.collection == _partition(name) for m in _fallback_memory)
         try:
-            col = _get_or_create_collection(name)
-            stats[name] = col.count()
-        except Exception:
-            stats[name] = len([m for m in _fallback_memory if m.collection == name])
+            stats[name] += await _with_collection(name, lambda col: col.count())
+        except _EmbeddingsDisabled:
+            pass
+        except Exception as exc:
+            logger.warning("Unable to count stored memories in %s: %s", name, exc)
     return stats
 
 
-async def clear_collection(collection: str, clear_fallback: bool = False) -> int:
-    """Delete all entries in a collection. Returns count deleted.
+async def clear_collection(
+    collection: str, clear_fallback: bool = False, *, ids: Collection[str] | None = None
+) -> int:
+    """Delete only the selected IDs, or the whole collection if ids is omitted."""
+    if collection not in COLLECTIONS:
+        raise ValueError(f"Unknown collection '{collection}'.")
+    if ids is not None and not ids:
+        return 0
 
-    Args:
-        collection: Which collection to clear.
-        clear_fallback: If True, also clear the in-memory fallback store.
-    """
+    def _delete(col: Any) -> int:
+        selected = col.get(ids=list(ids) if ids is not None else None, include=[])["ids"]
+        if selected:
+            col.delete(ids=selected)
+        return len(selected)
+
     count = 0
     try:
-        col = _get_or_create_collection(collection)
-        count = col.count()
-        if count > 0:
-            all_ids = col.get()["ids"]
-            if all_ids:
-                col.delete(ids=all_ids)
-    except Exception:
+        count = await _with_collection(collection, _delete)
+    except _EmbeddingsDisabled:
         pass
+    except Exception as exc:
+        logger.warning("Unable to delete memories from %s: %s", collection, exc)
 
     # Only clear fallback when explicitly requested (avoids cross-test contamination)
     if clear_fallback:
-        global _fallback_memory
         before = len(_fallback_memory)
-        _fallback_memory = [m for m in _fallback_memory if m.collection != collection]
+        _fallback_memory[:] = [
+            m for m in _fallback_memory
+            if m.collection != _partition(collection) or (ids is not None and m.id not in ids)
+        ]
         count += before - len(_fallback_memory)
     return count
 
@@ -382,7 +374,7 @@ def _search_fallback(
     scored = []
 
     for entry in _fallback_memory:
-        if entry.collection != collection:
+        if entry.collection != _partition(collection):
             continue
         if workspace_root and entry.metadata.get("workspace") != workspace_root:
             continue

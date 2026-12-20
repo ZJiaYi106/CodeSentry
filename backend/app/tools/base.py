@@ -4,17 +4,12 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel
 
-
-class RiskLevel(str, Enum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
+from app.security.permissions import RiskLevel
 
 
 @dataclass
@@ -65,10 +60,13 @@ class BaseTool(ABC):
     risk_level: RiskLevel = RiskLevel.LOW
     parameters: list[ToolParameter] = []
 
-    def __init__(self, workspace_root: str):
+    def __init__(self, workspace_root: str, candidates: dict[str, str] | None = None):
         import os
 
         self.workspace_root = os.path.abspath(workspace_root)
+        # Set only by the task owner. Model-supplied tool arguments cannot
+        # replace the mapping of target paths to the current task's drafts.
+        self.candidates = candidates
 
     # ── Path safety ──────────────────────────────────────
 

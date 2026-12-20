@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
-
-logger = logging.getLogger(__name__)
 
 
 class RiskLevel(str, Enum):
@@ -37,6 +34,16 @@ class ApprovalRequest:
     risk_level: RiskLevel
     reason: str
     status: ApprovalStatus = ApprovalStatus.PENDING
+    decision_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Snapshot one approval for HTTP and SSE, retaining the original short keys."""
+        return {
+            "id": self.id, "tool_name": self.tool_name, "tool": self.tool_name,
+            "arguments": self.arguments, "risk_level": self.risk_level.value,
+            "risk": self.risk_level.value, "reason": self.reason,
+            "status": self.status.value, "decision_reason": self.decision_reason,
+        }
 
 
 # ── Permission Whitelist ────────────────────────────────────

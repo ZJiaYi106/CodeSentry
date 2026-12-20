@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+import asyncio
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
 
+from app.memory import long_term
 from app.memory.long_term import (
     MemoryEntry,
-    _fallback_memory,
     _search_fallback,
     clear_collection,
     extract_and_store_insights,
@@ -40,15 +43,8 @@ class TestMemoryEntry:
 # ── Fallback Search ────────────────────────────────────────
 
 class TestFallbackSearch:
-    def setup_method(self):
-        """Ensure clean state by clearing and re-populating."""
-        import app.memory.long_term as ltm
-        ltm._fallback_memory.clear()
-
     def _add_entry(self, collection: str, content: str, **meta) -> None:
-        """Add to the module-level _fallback_memory via the module reference."""
-        import app.memory.long_term as ltm
-        ltm._fallback_memory.append(MemoryEntry(
+        long_term._fallback_memory.append(MemoryEntry(
             collection=collection,
             content=content,
             metadata=meta,
@@ -63,7 +59,7 @@ class TestFallbackSearch:
             task_type="refactor")
 
         results = _search_fallback("null check login", "fix_patterns", 3)
-        assert len(results) >= 1, f"Got {len(results)} results, _fallback_memory has {len(_fallback_memory)} entries"
+        assert len(results) == 1
         assert "NullPointerException" in results[0]["content"]
 
     def test_no_match_returns_empty(self):
@@ -86,8 +82,41 @@ class TestFallbackSearch:
 # ── Store & Search ─────────────────────────────────────────
 
 class TestStoreAndSearch:
-    def setup_method(self):
-        _fallback_memory.clear()
+    @pytest.mark.asyncio
+    async def test_search_propagates_shutdown_when_worker_has_just_finished(self, monkeypatch):
+        # The worker returns and shutdown requests cancellation in the same loop tick.
+        def finishing_worker(fn):
+            loop = asyncio.get_running_loop()
+            done = loop.create_future()
+            loop.call_soon(done.set_result, None)
+            loop.call_soon(asyncio.current_task().cancel)
+            return done
+
+        monkeypatch.setattr(asyncio, "to_thread", finishing_worker)
+        search = asyncio.create_task(search_memories("demo"))
+        with pytest.raises(asyncio.CancelledError):
+            await search
+
+    @pytest.mark.asyncio
+    async def test_offline_mode_never_opens_any_database(self):
+        await store_memory("demo")
+        await search_memories("demo")
+        await get_collection_stats()
+        long_term._get_chroma_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_fallback_storage_bounds_and_targeted_cleanup(self, monkeypatch):
+        monkeypatch.setattr(long_term, "MAX_FALLBACK_MEMORIES", 2)
+        await store_memory("old")
+        keep = await store_memory("demo" * 10000, metadata={"files": "x" * 10000}, workspace_root="/a")
+        remove = await store_memory("new")
+        assert [m.id for m in long_term._fallback_memory] == [keep, remove]
+        assert len(long_term._fallback_memory[0].content) <= long_term.MAX_FALLBACK_CHARS
+        assert long_term._fallback_memory[0].metadata == {"workspace": "/a", "truncated": True}
+        assert not await search_memories("demo", workspace_root="/b")
+        assert await clear_collection("fix_patterns", True, ids=[]) == 0
+        assert await clear_collection("fix_patterns", True, ids=[remove]) == 1
+        assert [m.id for m in long_term._fallback_memory] == [keep]
 
     @pytest.mark.asyncio
     async def test_store_and_retrieve(self):
@@ -137,8 +166,10 @@ class TestStoreAndSearch:
 # ── Extract Insights ───────────────────────────────────────
 
 class TestExtractInsights:
-    def setup_method(self):
-        _fallback_memory.clear()
+    @pytest.mark.asyncio
+    async def test_task_keywords_alone_are_not_a_resolution(self):
+        ids = await extract_and_store_insights(task="Fix demo bug", final_summary="No changes")
+        assert not ids and not long_term._fallback_memory
 
     @pytest.mark.asyncio
     async def test_extracts_fix_pattern(self):
@@ -171,9 +202,6 @@ class TestExtractInsights:
 # ── Collection Stats ───────────────────────────────────────
 
 class TestCollectionStats:
-    def setup_method(self):
-        _fallback_memory.clear()
-
     @pytest.mark.asyncio
     async def test_stats_counts_entries(self):
         await store_memory(content="Fix 1", collection="fix_patterns")
@@ -186,18 +214,31 @@ class TestCollectionStats:
 
     @pytest.mark.asyncio
     async def test_clear_collection(self):
-        await store_memory(content="Fix A", collection="fix_patterns")
-        await store_memory(content="Convention A", collection="project_conventions")
+        """Use a private collection even when invoked outside pytest fixtures."""
+        import chromadb
+        from chromadb.config import Settings
 
-        deleted = await clear_collection("fix_patterns", clear_fallback=True)
-        assert deleted >= 1
+        class OfflineEmbedding:
+            def __call__(self, input):
+                return [[0.0, 1.0] for _ in input]
 
-        stats = await get_collection_stats()
-        assert stats["fix_patterns"] == 0
-        assert stats["project_conventions"] >= 1  # Not cleared
-
-        # Clean up
-        await clear_collection("project_conventions")
+        with TemporaryDirectory() as root:
+            client = chromadb.PersistentClient(
+                path=root, settings=Settings(anonymized_telemetry=False)
+            )
+            with (
+                patch.object(long_term, "_get_chroma_client", return_value=client),
+                patch.object(long_term, "_get_embedding_fn", OfflineEmbedding),
+                patch.object(long_term, "_fallback_memory", []),
+            ):
+                keep = await store_memory("Existing", workspace_root="other")
+                remove = await store_memory("Fix A", workspace_root="this")
+                await store_memory("Convention A", "project_conventions")
+                assert await clear_collection("fix_patterns", ids=[remove]) == 1
+                assert client.get_collection("fix_patterns").get()["ids"] == [keep]
+                stats = await get_collection_stats()
+                assert stats["fix_patterns"] == 1
+                assert stats["project_conventions"] == 1
 
 
 # ── Orchestrator Integration ───────────────────────────────
@@ -206,19 +247,16 @@ class TestOrchestratorMemoryIntegration:
     """Verify the orchestrator stores AND retrieves memories."""
 
     @pytest.mark.asyncio
-    async def test_orchestrator_stores_memory(self, tmp_path):
-        from pathlib import Path
+    async def test_unchanged_project_does_not_record_a_fix(self, tmp_path):
         (tmp_path / "main.py").write_text("def main(): pass\n")
 
         from app.agents.orchestrator import Orchestrator
         orch = Orchestrator(workspace_root=str(tmp_path))
         result = await orch.run("Fix the null pointer bug")
 
-        # The orchestrator should have completed successfully
         assert result.success
-        # Check that memories were stored (we can search for them)
-        results = await search_memories("null pointer bug", "fix_patterns", n_results=3)
-        assert len(results) >= 0  # Fallback memory should work
+        assert result.verification == "not_applicable"
+        assert not await search_memories("null pointer bug", "fix_patterns")
 
     @pytest.mark.asyncio
     async def test_memory_retrieval_on_second_task(self, tmp_path):
@@ -227,17 +265,14 @@ class TestOrchestratorMemoryIntegration:
 
         from app.agents.orchestrator import Orchestrator
 
-        # Task 1: Fix a bug — this will store a fix_pattern
-        orch1 = Orchestrator(workspace_root=str(tmp_path))
-        result1 = await orch1.run("Fix the IndexError in pagination by adding bounds check")
-        assert result1.success
-
-        # Task 2: Similar bug — orchestrator should retrieve past fix
-        orch2 = Orchestrator(workspace_root=str(tmp_path))
-        result2 = await orch2.run("Fix list index out of range in pagination")
-        assert result2.success
-        # The augmented_task should contain memory context if retrieval worked
-        # (We verify the orchestrator runs without error — memory is best-effort)
+        await extract_and_store_insights(
+            "Fix IndexError in pagination", "Added bounds check", ["main.py"], str(tmp_path)
+        )
+        orch = Orchestrator(workspace_root=str(tmp_path))
+        with patch.object(orch.analyst, "run", wraps=orch.analyst.run) as analyze:
+            result = await orch.run("Analyze pagination")
+        assert result.success
+        assert "Added bounds check" in analyze.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_planner_injects_memory(self, tmp_path):
@@ -249,6 +284,7 @@ class TestOrchestratorMemoryIntegration:
             content="Fixed TypeError in auth.py by adding isinstance check before string operation",
             collection="fix_patterns",
             metadata={"task_type": "bug_fix", "file": "auth.py"},
+            workspace_root=str(tmp_path),
         )
 
         from app.agents.planner import planner_node
@@ -270,11 +306,11 @@ class TestOrchestratorMemoryIntegration:
             "pending_approval_id": None,
         }
 
-        with patch("app.agents.planner.get_model", side_effect=RuntimeError("No API key")):
-            result = await planner_node(state)
-
-        assert len(result["plan"]) >= 3
-        # The fallback plan should still work — memory injection is best-effort
+        model = AsyncMock()
+        model.ainvoke.return_value = AIMessage(content="[]")
+        with patch("app.agents.planner.get_model", return_value=model):
+            await planner_node(state)
+        assert "adding isinstance check" in model.ainvoke.await_args.args[0]
 
 
 # ── Workspace scoping ──────────────────────────────────────
@@ -285,8 +321,6 @@ class TestWorkspaceScoping:
 
     @pytest.mark.asyncio
     async def test_store_and_search_scoped_by_workspace(self):
-        await clear_collection("fix_patterns", clear_fallback=True)
-
         await store_memory(
             "Fixed a typo in project A's utils.py",
             "fix_patterns",
@@ -321,10 +355,24 @@ class TestWorkspaceScoping:
         """Insights stored after an orchestrator run carry the workspace path."""
         (tmp_path / "main.py").write_text("def main(): pass\n")
 
+        from app.agents.base_agent import SubAgentResult
         from app.agents.orchestrator import Orchestrator
+
         orch = Orchestrator(workspace_root=str(tmp_path))
-        result = await orch.run("Fix the null pointer bug")
+        orch.analyst.run = AsyncMock(return_value=SubAgentResult("analysis", True, "Found bug"))
+        orch.implementer.run = AsyncMock(return_value=SubAgentResult("implementation", True, "", [
+            {"tool": "write_patch", "success": True,
+             "data": {"file": "main.new.py", "target_file": "main.py", "sha256": "digest"}}
+        ]))
+        orch.reviewer.run = AsyncMock(return_value=SubAgentResult("review", True, "", [
+            {"tool": "run_tests", "success": True,
+             "data": {"target": "candidate", "exit_code": 0, "command": "python -m pytest",
+                      "candidate_hashes": {"main.py": "digest"},
+                      "candidates": {"main.py": "main.new.py"}}}
+        ]))
+        result = await orch.run("Fix the null pointer bug", checks=["python -m pytest"])
         assert result.success
+        assert result.verification == "passed"
 
         # Scoped search for this workspace must see the stored insight.
         found = await search_memories(
@@ -334,4 +382,6 @@ class TestWorkspaceScoping:
         other = await search_memories(
             "null pointer bug", "fix_patterns", workspace_root=str(tmp_path) + "-other"
         )
+        assert len(found) == 1
+        assert found[0]["metadata"]["files"] == "main.py"
         assert len(other) == 0

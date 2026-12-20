@@ -30,18 +30,22 @@ class ListFilesTool(BaseTool):
         entries: list[dict[str, Any]] = []
         if recursive:
             for root, dirs, files in os.walk(full_path):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                dirs[:] = [
+                    d for d in dirs
+                    if not os.path.islink(os.path.join(root, d)) and not d.startswith(".")
+                    and d not in ("node_modules", "venv", "__pycache__")
+                ]
                 rel_root = os.path.relpath(root, self.workspace_root)
                 for name in sorted(dirs):
                     entries.append({"type": "dir", "path": os.path.join(rel_root, name)})
                 for name in sorted(files):
-                    if name.startswith("."):
+                    if name.startswith(".") or os.path.islink(os.path.join(root, name)):
                         continue
                     entries.append({"type": "file", "path": os.path.join(rel_root, name)})
         else:
             with os.scandir(full_path) as it:
-                for entry in sorted(it, key=lambda e: (not e.is_dir(), e.name)):
-                    if entry.name.startswith("."):
+                for entry in sorted(it, key=lambda e: (not e.is_dir(follow_symlinks=False), e.name)):
+                    if entry.name.startswith(".") or entry.is_symlink():
                         continue
                     entries.append({
                         "type": "dir" if entry.is_dir() else "file",

@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Callable
 
+from app.audit.logger import log_event
 from app.security.permissions import ApprovalRequest, ApprovalStatus, RiskLevel
 
 logger = logging.getLogger(__name__)
@@ -84,8 +85,7 @@ class ApprovalGate(_BaseGate):
         self._emit = emit
         self._timeout = timeout_seconds
         self._heartbeat = heartbeat_seconds
-        self._events: dict[str, asyncio.Event] = {}
-        self._results: dict[str, bool] = {}
+        self._pending: dict[str, tuple[ApprovalRequest, asyncio.Event]] = {}
 
     async def request(
         self,
@@ -94,69 +94,52 @@ class ApprovalGate(_BaseGate):
         agent_name: str,
         risk: RiskLevel,
     ) -> ApprovalDecision:
-        """Ask for approval and block until resolved or timed out."""
+        """Keep pending and terminal snapshots distinct, including cancellation."""
         req = self._new_request(tool_name, arguments, agent_name, risk)
-        ev = asyncio.Event()
-        self._events[req.id] = ev
-
-        logger.info(
-            "APPROVAL | request %s tool=%s risk=%s agent=%s",
-            req.id, tool_name, risk.value, agent_name,
-        )
-
-        self._emit_sse("approval_required", {
-            "id": req.id,
-            "tool": tool_name,
-            "arguments": arguments,
-            "risk": risk.value,
-            "reason": req.reason,
-            "status": ApprovalStatus.PENDING.value,
-        })
-
-        # Heartbeat: keep the SSE stream alive while the user decides.
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(req.id))
-
+        event = asyncio.Event()
+        self._pending[req.id] = (req, event)
+        self._emit_sse("approval_required", req.to_dict())
+        heartbeat = asyncio.create_task(self._heartbeat_loop(req.id))
         try:
-            await asyncio.wait_for(ev.wait(), timeout=self._timeout)
+            async with asyncio.timeout(self._timeout):
+                await event.wait()
         except asyncio.TimeoutError:
-            logger.warning("APPROVAL | %s timed out after %ss — denying", req.id, self._timeout)
-            self._set_status(req, ApprovalStatus.REJECTED)
-            return ApprovalDecision(
-                approved=False,
-                status=ApprovalStatus.REJECTED,
-                id=req.id,
-                reason=f"approval timed out after {self._timeout}s",
-            )
+            self._finish(req.id, False, f"approval timed out after {self._timeout}s")
+        except asyncio.CancelledError:
+            self._finish(req.id, False, "task cancelled")
+            raise
         finally:
-            heartbeat_task.cancel()
-
-        approved = self._results.get(req.id, False)
-        self._set_status(req, ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED)
-
-        self._emit_sse("approval_resolved", {
-            "id": req.id,
-            "tool": tool_name,
-            "status": req.status.value,
-        })
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
 
         return ApprovalDecision(
-            approved=approved,
+            approved=req.status == ApprovalStatus.APPROVED,
             status=req.status,
             id=req.id,
-            reason="approved by user" if approved else "rejected by user",
+            reason=req.decision_reason or req.reason,
         )
 
     def resolve(self, approval_id: str, approved: bool) -> bool:
-        """Resolve a pending request.  Returns False if id is unknown/already resolved."""
-        ev = self._events.get(approval_id)
-        if ev is None or ev.is_set():
-            return False
-        self._results[approval_id] = approved
-        ev.set()
-        logger.info("APPROVAL | %s resolved approved=%s", approval_id, approved)
-        return True
+        reason = "approved by user" if approved else "rejected by user"
+        return self._finish(approval_id, approved, reason)
 
-    # ── internals ──────────────────────────────────────────
+    def _finish(self, approval_id: str, approved: bool, reason: str) -> bool:
+        # A resolver and a timeout may arrive in the same event-loop turn.
+        # Only the first can consume the entry, update the ledger and publish.
+        pending = self._pending.pop(approval_id, None)
+        if pending is None:
+            return False
+        req, event = pending
+        req.status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+        req.decision_reason = reason
+        event.set()
+        self._emit_sse("approval_resolved", req.to_dict())
+        log_event(
+            event_type="approval", tool_name=req.tool_name, risk_level=req.risk_level.value,
+            success=approved, output_summary=reason,
+            extra={"task_id": self.task_id, "approval_id": req.id, "status": req.status.value},
+        )
+        return True
 
     async def _heartbeat_loop(self, approval_id: str) -> None:
         """Emit periodic progress events while a request is pending."""
@@ -178,9 +161,6 @@ class ApprovalGate(_BaseGate):
         except Exception as exc:  # never let SSE plumbing break the gate
             logger.debug("APPROVAL | emit failed: %s", exc)
 
-    def _set_status(self, req: ApprovalRequest, status: ApprovalStatus) -> None:
-        req.status = status
-
 
 class AutoApproveGate(_BaseGate):
     """Non-blocking gate: immediately approves everything, visibly.
@@ -199,6 +179,12 @@ class AutoApproveGate(_BaseGate):
     ) -> ApprovalDecision:
         req = self._new_request(tool_name, arguments, agent_name, risk)
         req.status = ApprovalStatus.AUTO_APPROVED
+        req.decision_reason = "无人审批-自动放行"
+        log_event(
+            event_type="approval", agent=agent_name, tool_name=tool_name,
+            risk_level=risk.value, success=True,
+            extra={"approval_id": req.id, "status": req.status.value},
+        )
         logger.info(
             "APPROVAL | auto-approve %s tool=%s risk=%s agent=%s (no human in the loop)",
             req.id, tool_name, risk.value, agent_name,
@@ -207,7 +193,7 @@ class AutoApproveGate(_BaseGate):
             approved=True,
             status=ApprovalStatus.AUTO_APPROVED,
             id=req.id,
-            reason="无人审批-自动放行",
+            reason=req.decision_reason,
         )
 
     def resolve(self, approval_id: str, approved: bool) -> bool:  # pragma: no cover - no-op

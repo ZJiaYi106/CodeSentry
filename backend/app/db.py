@@ -15,6 +15,7 @@ class Base(DeclarativeBase):
 
 _engine = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
+initialized = False
 
 
 async def get_engine():
@@ -26,6 +27,8 @@ async def get_engine():
             settings.postgres_dsn,
             echo=False,
             pool_size=5,
+            pool_timeout=5,
+            connect_args={"timeout": 3, "command_timeout": 5},
         )
     return _engine
 
@@ -46,8 +49,23 @@ async def get_session() -> AsyncSession:
         yield session
 
 
-async def init_db():
-    """Create all tables (for development / demo use)."""
+async def init_db() -> None:
+    """Register the audit model before creating a fresh database's tables."""
+    from app.audit.logger import AuditRecord  # noqa: F401
+
+    global initialized
+    initialized = False
     engine = await get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    initialized = True
+
+
+async def close_db() -> None:
+    """Release the engine and any session factory bound to its loop."""
+    global _engine, _sessionmaker, initialized
+    engine = _engine
+    _engine = _sessionmaker = None
+    initialized = False
+    if engine is not None:
+        await engine.dispose()

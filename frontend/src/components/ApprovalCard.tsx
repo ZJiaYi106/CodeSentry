@@ -4,16 +4,17 @@ import type { ApprovalRequest } from "../types";
 interface Props {
   approvals: ApprovalRequest[];
   onResolve: (approvalId: string, action: "approve" | "reject") => void;
-  taskId: string | null;
+  disabled: boolean;
 }
 
 const RISK_CN: Record<string, string> = {
   high: "高风险",
   medium: "中风险",
   low: "低风险",
+  unknown: "风险未知",
 };
 
-const ApprovalCard: React.FC<Props> = ({ approvals, onResolve, taskId }) => {
+const ApprovalCard: React.FC<Props> = ({ approvals, onResolve, disabled }) => {
   const pending = approvals.filter((a) => a.status === "pending");
   const resolved = approvals.filter((a) => a.status !== "pending");
 
@@ -21,7 +22,7 @@ const ApprovalCard: React.FC<Props> = ({ approvals, onResolve, taskId }) => {
 
   return (
     <div className="approvals">
-      <h3>待审批</h3>
+      <h3>{pending.length ? "待审批" : "审批记录"}</h3>
 
       {pending.length > 0 && (
         <div className="approval-pending">
@@ -37,21 +38,23 @@ const ApprovalCard: React.FC<Props> = ({ approvals, onResolve, taskId }) => {
               <pre className="approval-args">
                 {JSON.stringify(apr.arguments, null, 2)}
               </pre>
+              {apr.error && <div className="error-banner" role="alert">{apr.error}</div>}
               <div className="approval-actions">
                 <button
                   className="btn-approve"
                   onClick={() => onResolve(apr.id, "approve")}
-                  disabled={!taskId}
+                  disabled={disabled || apr.submitting}
                 >
                   批准
                 </button>
                 <button
                   className="btn-reject"
                   onClick={() => onResolve(apr.id, "reject")}
-                  disabled={!taskId}
+                  disabled={disabled || apr.submitting}
                 >
                   拒绝
                 </button>
+                {apr.submitting && <span role="status">提交中…</span>}
               </div>
             </div>
           ))}
@@ -62,9 +65,10 @@ const ApprovalCard: React.FC<Props> = ({ approvals, onResolve, taskId }) => {
         <div className="approval-resolved">
           {resolved.map((apr) => (
             <div key={apr.id} className={`approval-item approval-${apr.status}`}>
-              <span className="approval-resolved-label">
-                {apr.status === "approved" ? "✅" : "❌"}{" "}
-                {apr.tool} — {apr.status === "approved" ? "已批准" : apr.status === "rejected" ? "已拒绝" : apr.status}
+              <span className="approval-resolved-label" title={apr.decision_reason || undefined}>
+                {apr.status === "rejected" ? "×" : "✓"}{" "}
+                {apr.tool} — {apr.decision_reason === "task cancelled" ? "已撤回" : apr.status === "approved" ? "已批准" : apr.status === "rejected" ? "已拒绝" : "已自动批准"}
+                {apr.decision_reason?.includes("timed out") && "（审批超时）"}
               </span>
             </div>
           ))}

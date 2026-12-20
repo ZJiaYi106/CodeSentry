@@ -17,6 +17,7 @@ function asRecord(v: unknown): Record<string, unknown> | undefined {
 export function describeToolCall(call: ToolCall): string {
   const d = asRecord(call.data);
   const name = TOOL_NAMES_CN[call.tool] || `调用 ${call.tool}`;
+  if (call.success === false && !d) return name;
 
   switch (call.tool) {
     case "list_files": {
@@ -42,11 +43,14 @@ export function describeToolCall(call: ToolCall): string {
       return `${name} 创建文件「${d?.file ?? "文件"}」${size}`;
     }
     case "run_tests": {
+      const target = d?.target === "candidate" ? "候选版本" : d?.target === "workspace" ? "原工作区" : "";
       const cmd = d?.command ? `「${d.command}」` : "测试命令";
       const exit = d?.exit_code != null ? `（退出码 ${d.exit_code}）` : "";
-      return `${name} ${cmd}${exit}`;
+      return `${name} ${target}${cmd}${exit}`;
     }
     case "git_diff": {
+      const count = Object.keys(asRecord(d?.candidates) || {}).length;
+      if (count) return `${name}（含 ${count} 个候选文件）`;
       const empty = d?.empty !== false;
       return `${name}（${empty ? "当前没有未提交的变更" : "存在未提交的变更"}）`;
     }

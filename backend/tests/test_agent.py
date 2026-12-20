@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -17,6 +17,7 @@ from app.agents.planner import _pattern_based_plan, planner_node
 from app.agents.reflector import _rule_based_reflection, reflector_node
 from app.agents.summarizer import _build_fallback_summary, summarizer_node
 from app.memory.short_term import AgentState, NextAction, PlanStep
+from app.models.provider import ModelNotConfigured
 
 
 # ── State fixture ──────────────────────────────────────────
@@ -97,7 +98,7 @@ class TestPlanner:
         (tmp_path / "README.md").write_text("# Test Project\n")
         (tmp_path / "test_sample.py").write_text("def test_pass(): assert True\n")
 
-        with patch("app.agents.planner.get_model", side_effect=RuntimeError("No API key")):
+        with patch("app.agents.planner.get_model", side_effect=ModelNotConfigured("No API key")):
             result = await planner_node(base_state)
         assert len(result["plan"]) >= 3
         assert result["iteration"] == 1
@@ -110,7 +111,7 @@ class TestPlanner:
         base_state["iteration"] = 3
         (tmp_path / "README.md").write_text("# Test\n")
 
-        with patch("app.agents.planner.get_model", side_effect=RuntimeError("No API key")):
+        with patch("app.agents.planner.get_model", side_effect=ModelNotConfigured("No API key")):
             result = await planner_node(base_state)
         # Old plan should be replaced
         assert result["plan"][0]["id"] != "old"
@@ -167,7 +168,7 @@ class TestReflector:
         ]
         base_state["current_step_index"] = 1
 
-        with patch("app.agents.reflector.get_model", side_effect=RuntimeError("No API key")):
+        with patch("app.agents.reflector.get_model", side_effect=ModelNotConfigured("No API key")):
             result = await reflector_node(base_state)
         assert result["next_action"] in ("continue", "replan", "finish")
 
@@ -197,7 +198,7 @@ class TestSummarizer:
 
     @pytest.mark.asyncio
     async def test_summarizer_node_fallback(self, base_state):
-        with patch("app.agents.summarizer.get_model", side_effect=RuntimeError("No API key")):
+        with patch("app.agents.summarizer.get_model", side_effect=ModelNotConfigured("No API key")):
             result = await summarizer_node(base_state)
         assert result["next_action"] == "finish"
         assert len(result["final_summary"]) > 50
@@ -259,7 +260,10 @@ class TestToolExecutor:
         base_state["current_step_index"] = 0
         result = await tool_executor_node(base_state)
         # list_files with default args (path="." which gets resolved to workspace_root)
-        assert result["plan"][0]["status"] in ("completed", "failed")
+        assert result["plan"][0]["status"] == "completed"
+        assert result["error"] is None
+        assert "a.py" in result["plan"][0]["result_summary"]
+        assert len(result["observations"]) == 1
         assert len(result["tool_results"]) == 1
         # Tool result exists — verify structure
         tr = result["tool_results"][0]
@@ -299,12 +303,25 @@ class TestAgentRun:
 
         from app.agents.graph import run_agent
 
-        with patch("app.agents.planner.get_model", side_effect=RuntimeError("No API key")), \
-             patch("app.agents.reflector.get_model", side_effect=RuntimeError("No API key")), \
-             patch("app.agents.summarizer.get_model", side_effect=RuntimeError("No API key")):
+        with patch("app.agents.planner.get_model", side_effect=ModelNotConfigured("No API key")), \
+             patch("app.agents.reflector.get_model", side_effect=ModelNotConfigured("No API key")), \
+             patch("app.agents.summarizer.get_model", side_effect=ModelNotConfigured("No API key")):
             final = await run_agent("Fix a bug", str(tmp_path), max_iterations=5)
 
         assert final["next_action"] == "finish"
         assert len(final["plan"]) > 0
-        assert len(final["tool_results"]) > 0
+        assert final["success"] and final["outcome"] == "degraded"
+        assert [c["tool"] for c in final["tool_results"]] == [
+            "list_files", "search_code", "read_file", "run_tests",
+        ]
+        assert all(c["success"] for c in final["tool_results"])
         assert len(final["final_summary"]) > 0
+
+    async def test_model_outage_does_not_start_an_offline_test_run(self, tmp_path):
+        from app.agents.graph import run_agent
+
+        with patch("app.agents.planner.get_model", side_effect=RuntimeError("service offline")):
+            result = await run_agent("Fix a bug", str(tmp_path))
+        assert result["error"] == "service offline"
+        assert result["outcome"] == "failed"
+        assert result["tool_results"] == []

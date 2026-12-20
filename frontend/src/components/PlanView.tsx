@@ -25,7 +25,7 @@ const PlanView: React.FC<Props> = ({ plan }) => {
         {steps.map((step) => (
           <div key={step.id} className={`plan-step plan-step-${step.status}`}>
             <span className="step-status">
-              {step.status === "completed" ? "✅" : step.status === "failed" ? "❌" : step.status === "running" ? "⏳" : "○"}
+              {step.status === "completed" ? "✓" : step.status === "failed" ? "×" : step.status === "running" ? "…" : "○"}
             </span>
             <span className="step-desc">{step.description}</span>
             {step.tool_name && <span className="step-tool">{step.tool_name}</span>}

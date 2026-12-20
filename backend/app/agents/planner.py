@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import logging
 import re
 from typing import Any
 
 from app.agents.prompts import PLANNER_SYSTEM_PROMPT
-from app.models.provider import get_model
+from app.models.options import text_content
+from app.models.provider import ModelNotConfigured, get_model, invocation_error
+from app.models.vision import with_images
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +87,7 @@ async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
     iteration = state.get("iteration", 0)
     previous_observations = state.get("observations", [])
 
-    logger.info("PLANNER | task='%s...' iteration=%d", task[:80], iteration)
+    logger.info("PLANNER | iteration=%d", iteration)
 
     # ── Retrieve long-term memory ──────────────────────────
     memory_context = ""
@@ -129,7 +132,7 @@ async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
         prompt = (
             f"{PLANNER_SYSTEM_PROMPT}\n\n"
             f"{memory_context}"
-            f"## User Task\n{task}\n{obs_context}\n\n"
+            f"## User Task\n{state.get('context') or task}\n{obs_context}\n\n"
             f"## Available Tools\n"
             f"- list_files: List directory contents (risk: low)\n"
             f"- search_code: Search code with regex patterns (risk: low)\n"
@@ -158,13 +161,9 @@ async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
             logger.info("PLANNER | cache HIT — using cached response")
             content = cached_response
         else:
-            import asyncio as _asyncio
-            try:
-                result = await _asyncio.wait_for(model.ainvoke(prompt), timeout=90)
-            except _asyncio.TimeoutError:
-                logger.warning("PLANNER | LLM call timed out, using fallback")
-                raise
-            content = result.content if hasattr(result, "content") else str(result)
+            async with asyncio.timeout(90):
+                result = await model.ainvoke(with_images(prompt))
+            content = text_content(result.content) if hasattr(result, "content") else str(result)
             # Store in cache for future
             try:
                 from app.models.cache import set_cached as cache_set
@@ -172,17 +171,19 @@ async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
 
-        # Extract JSON from the response
+        # Never execute an unrelated fallback plan after a model failure.
         json_match = re.search(r"\[.*\]", content, re.DOTALL)
-        if json_match:
-            plan_steps = json.loads(json_match.group(0))
-        else:
-            logger.warning("Could not extract JSON from planner response, using fallback")
-            plan_steps = _pattern_based_plan(task)
-
-    except Exception as exc:
-        logger.warning("LLM planner failed, using pattern-based fallback: %s", exc)
+        plan_steps = json.loads(json_match.group(0)) if json_match else None
+        if not plan_steps or not all(isinstance(step, dict) for step in plan_steps):
+            raise ValueError("模型未返回有效计划")
+    except ModelNotConfigured:
         plan_steps = _pattern_based_plan(task)
+        state["degraded"] = True
+    except Exception as exc:
+        state["error"] = invocation_error(exc)
+        state["next_action"] = "finish"
+        state["iteration"] = iteration + 1
+        return state
 
     # Ensure each step has the required fields
     for i, step in enumerate(plan_steps):
@@ -190,10 +191,6 @@ async def planner_node(state: dict[str, Any]) -> dict[str, Any]:
         step.setdefault("status", "pending")
         step.setdefault("tool_args", {})
         step.setdefault("result_summary", "")
-
-    # If no plan was generated, use fallback
-    if not plan_steps:
-        plan_steps = _pattern_based_plan(task)
 
     state["plan"] = plan_steps
     state["current_step_index"] = 0

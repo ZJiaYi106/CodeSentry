@@ -6,15 +6,24 @@ Sub-agents call the LLM via _llm_call(), which handles the tool-calling loop:
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
+from app.agents.execution import execute_tool
+from app.config import get_settings
+from app.memory.compressor import compress_if_needed
+from app.models.options import text_content
+from app.models.provider import ModelNotConfigured, invocation_error
+from app.models.vision import with_images
 from app.security.approval_gate import AutoApproveGate, EmitFn, _BaseGate
-from app.security.permissions import RiskLevel, get_tool_risk, needs_approval
+from app.security.permissions import RiskLevel, needs_approval
 from app.tools.base import ToolResult
 from app.tools.registry import ToolRegistry
 
@@ -31,6 +40,19 @@ class SubAgentResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     duration_ms: float = 0.0
+    degraded: bool = False
+
+
+@dataclass
+class ModelBudget:
+    """One shared count for every model round, including retries and wrap-ups."""
+    remaining: int
+    reserve: int = 0
+
+    def consume(self) -> None:
+        if self.remaining <= self.reserve:
+            raise RuntimeError("已达到任务的模型调用轮数上限")
+        self.remaining -= 1
 
 
 class BaseSubAgent:
@@ -45,7 +67,8 @@ class BaseSubAgent:
 
     name: str = "base"
     description: str = ""
-    allowed_tools: list[str] = []  # tool names this agent may use
+    allowed_tools: list[str] = []
+    max_rounds = 6
 
     def __init__(
         self,
@@ -53,15 +76,17 @@ class BaseSubAgent:
         auto_approve_risk: RiskLevel = RiskLevel.LOW,
         approval_gate: _BaseGate | None = None,
         emit: EmitFn | None = None,
+        *,
+        candidates: dict[str, str] | None = None,
+        budget: ModelBudget | None = None,
     ):
         self.workspace_root = workspace_root
-        self._registry = ToolRegistry(workspace_root)
+        self._registry = ToolRegistry(workspace_root, candidates=candidates)
         self.auto_approve_risk = auto_approve_risk
-        # None is resolved lazily to AutoApproveGate at first gated call, so
-        # direct/demo usage (no human) stays non-blocking yet auditable.
-        self.approval_gate = approval_gate
-        # Live SSE event sink (progress / tool_call). None in direct usage.
+        self.approval_gate = approval_gate or AutoApproveGate()
         self._emit = emit
+        self.budget = budget
+        self._records: list[dict[str, Any]] = []
 
     def _emit_event(self, event_type: str, data: dict[str, Any]) -> None:
         """Push a live event to the SSE stream if a sink is wired in."""
@@ -94,274 +119,104 @@ class BaseSubAgent:
 
     # ── LLM tool-calling loop ────────────────────────────────
 
-    async def _llm_call(
-        self, task: str, max_rounds: int = 6
-    ) -> tuple[str, list[dict[str, Any]]]:
-        """Call the LLM with this agent's tools, handling the tool-calling loop.
+    async def _tool(self, name: str, **kwargs: Any) -> ToolResult:
+        if name not in self.allowed_tools:
+            raise ValueError(f"{self.name} cannot use tool {name}")
+        result = await execute_tool(
+            self._registry, name, kwargs, agent=self.name, gate=self.approval_gate,
+            threshold=self.auto_approve_risk, emit=self._emit,
+        )
+        self._records.append({"agent": self.name, **result.to_dict()})
+        return result
 
-        Pattern: call WITH tools → execute any tool calls → loop. The model may
-        keep calling tools across rounds (multi-round exploration) and finishes
-        when it returns a text answer WITHOUT tool calls. A single text-only
-        call is used only as a wrap-up when max_rounds is exhausted.
-
-        Each individual LLM call has a 90-second asyncio hard deadline
-        (in addition to the 120-second HTTP-level request_timeout on the model).
-
-        Returns (final_text_output, tool_call_records).
-        """
-        import asyncio
-
+    async def _llm_call(self, task: str) -> str:
+        """Record each tool at execution time so later errors cannot discard work."""
         from app.models.provider import get_model
 
-        LLM_CALL_TIMEOUT = 90  # seconds per individual LLM invocation
-
         model = get_model()
+        budget = self.budget or ModelBudget(get_settings().max_iterations)
+        conversation = [SystemMessage(content=self.system_prompt), HumanMessage(content=task)]
+        bound = model.bind_tools([tool.to_openai_function() for tool in self.tools])
 
-        async def _invoke_with_retry(
-            awaitable_factory, attempts: int = 2
-        ):
-            """Invoke the LLM with a hard timeout, retrying once on timeout.
-
-            Transient API slowness (especially on shared endpoints at peak
-            hours) is common — a single retry recovers most of these.
-            """
-            last_exc: Exception | None = None
-            for attempt in range(1, attempts + 1):
+        async def invoke(client):
+            nonlocal conversation
+            conversation = await compress_if_needed(conversation, model=None)
+            for attempt in range(2):
+                budget.consume()
                 try:
-                    return await asyncio.wait_for(
-                        awaitable_factory(), timeout=LLM_CALL_TIMEOUT
-                    )
-                except asyncio.TimeoutError:
-                    last_exc = asyncio.TimeoutError(
-                        f"LLM call timed out after {LLM_CALL_TIMEOUT}s"
-                    )
-                    logger.warning(
-                        "%s | LLM call timed out (attempt %d/%d), retrying…",
-                        self.name, attempt, attempts,
-                    )
-            raise last_exc  # type: ignore[misc]
+                    async with asyncio.timeout(90):
+                        return await client.ainvoke(with_images(conversation))
+                except asyncio.TimeoutError as exc:
+                    if attempt or budget.remaining == 0:
+                        raise TimeoutError("模型调用超时（90 秒）") from exc
+                    logger.warning("%s | model timeout, retrying", self.name)
 
-        # Build tool schemas and name→instance map for this agent
-        tool_schemas: list[dict[str, Any]] = []
-        tool_map: dict[str, Any] = {}
-        for name in self.allowed_tools:
-            try:
-                tool = self._registry.get(name)
-                tool_schemas.append(tool.to_openai_function())
-                tool_map[name] = tool
-            except KeyError:
-                logger.warning("Tool '%s' not found in registry, skipping", name)
-
-        if not tool_schemas:
-            logger.warning("%s has no tools available", self.name)
-            return f"[{self.name}] No tools available.", []
-
-        conversation: list = [
-            SystemMessage(content=self.system_prompt),
-            HumanMessage(content=task),
-        ]
-
-        tool_calls_record: list[dict[str, Any]] = []
-
-        model_with_tools = model.bind_tools(tool_schemas)
-
-        for round_num in range(max_rounds):
-            # ── Call WITH tools ───────────────────────────────
-            logger.info("%s | round %d: calling with tools", self.name, round_num + 1)
+        for round_num in range(self.max_rounds):
             self._emit_event("progress", {
-                "message": (
-                    f"{self.name} 正在思考下一步行动（第 {round_num + 1}/{max_rounds} 轮）…"
-                ),
+                "message": f"{self.name} 正在处理第 {round_num + 1} 轮，剩余 {budget.remaining} 次模型调用",
             })
-
-            try:
-                response = await _invoke_with_retry(
-                    lambda: model_with_tools.ainvoke(conversation)
-                )
-            except asyncio.TimeoutError:
-                logger.error("%s | LLM call timed out in round %d", self.name, round_num + 1)
-                return (
-                    f"[{self.name}] LLM call timed out after {LLM_CALL_TIMEOUT}s",
-                    tool_calls_record,
-                )
-            except Exception as exc:
-                logger.error("%s | LLM call failed in round %d: %s", self.name, round_num, exc)
-                return (
-                    f"[{self.name}] LLM call failed: {exc}",
-                    tool_calls_record,
-                )
-
-            # If NO tool calls — the model has finished exploring; return its text.
-            if not (hasattr(response, "tool_calls") and response.tool_calls):
-                content = self._extract_text(response)
-                logger.info("%s | done (no tool calls) in round %d", self.name, round_num + 1)
-                return content, tool_calls_record
-
-            # ── Execute all tool calls ─────────────────────────
+            if budget.remaining <= budget.reserve:
+                if self._records:
+                    return ""
+                budget.consume()
+            response = await invoke(bound)
+            tool_calls = getattr(response, "tool_calls", None)
+            if not tool_calls:
+                return self._extract_text(response)
             conversation.append(response)
+            async def dispatch(tc):
+                name = tc["name"]
+                if name not in self.allowed_tools:
+                    return {"success": False, "error": f"Tool {name} unavailable"}
+                args = tc["args"]
+                if name == "write_patch" and args.get("old_text") is None:
+                    candidate = self._registry.candidates.get(args.get("file_path"))
+                    if candidate and (Path(self.workspace_root) / candidate).read_bytes() == str(
+                        args.get("content", "")
+                    ).encode():
+                        return {"success": False, "error": "候选内容无变化，请勿重复写入"}
+                return (await self._tool(name, **args)).to_dict()
 
-            for tc in response.tool_calls:
-                tool_name: str = tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")
-                tool_args: dict = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-                tc_id: str = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
+            # Parallelize independent read requests only. Writes, approvals and tests
+            # remain ordered, and a denial cancels all remaining actions in this turn.
+            if len(tool_calls) > 24:
+                raise ValueError("单轮工具请求过多，请缩小任务范围")
+            concurrent = all(tc["name"] in {"list_files", "search_code", "git_diff", "read_file"}
+                             and not needs_approval(tc["name"], self.auto_approve_risk)
+                             for tc in tool_calls)
+            values = []
+            if concurrent:
+                for i in range(0, len(tool_calls), 4):
+                    values.extend(await asyncio.gather(*(dispatch(t) for t in tool_calls[i:i + 4])))
+            else:
+                for tc in tool_calls:
+                    value = await dispatch(tc)
+                    values.append(value)
+                    if (value.get("error") or "").startswith("Approval denied"):
+                        return ""
+                    if tc["name"] == "run_tests" and (value.get("data") or {}).get("blocked"):
+                        return ""
+            for tc, feedback in zip(tool_calls, values):
+                conversation.append(ToolMessage(
+                    content=json.dumps(feedback, ensure_ascii=False, default=str),
+                    tool_call_id=tc["id"],
+                ))
+            conversation.append(HumanMessage(content=(
+                "请根据工具的实际结果判断是否需要继续调用工具。"
+                "如果信息已经足够，请直接输出最终结论。"
+            )))
 
-                logger.info(
-                    "%s | executing: %s(%s)",
-                    self.name, tool_name,
-                    json.dumps(tool_args, ensure_ascii=False)[:200],
-                )
-
-                if tool_name in tool_map:
-                    # ── Approval gate: check BEFORE executing risky tools ──
-                    # This is the real interception point. Tools whose risk
-                    # exceeds the auto-approve threshold must be approved
-                    # before they touch the filesystem / run commands.
-                    try:
-                        gated = needs_approval(tool_name, self.auto_approve_risk)
-                    except ValueError:
-                        gated = False  # unknown tool — handled by the else-branch below
-
-                    if gated:
-                        risk = get_tool_risk(tool_name)
-                        gate = self.approval_gate or AutoApproveGate()
-                        self.approval_gate = gate  # reuse for subsequent calls
-                        decision = await gate.request(
-                            tool_name, tool_args, self.name, risk
-                        )
-                        if not decision.approved:
-                            logger.warning(
-                                "%s | tool '%s' DENIED (%s) — not executed",
-                                self.name, tool_name, decision.reason,
-                            )
-                            denied = ToolResult(
-                                tool_name=tool_name,
-                                success=False,
-                                error=f"Approval denied: {decision.reason}",
-                                risk_level=risk,
-                            )
-                            tool_calls_record.append(denied.to_dict())
-                            self._emit_event("tool_call", {
-                                "agent": self.name,
-                                **denied.to_dict(),
-                            })
-                            conversation.append(ToolMessage(
-                                content=(
-                                    f"Tool '{tool_name}' was NOT approved "
-                                    f"({decision.reason}) and was NOT executed. "
-                                    f"Adjust your plan accordingly."
-                                ),
-                                tool_call_id=tc_id,
-                            ))
-                            continue  # skip execution, move to next tool call
-
-                    try:
-                        result = await tool_map[tool_name].run(**tool_args)
-                        tool_calls_record.append(result.to_dict())
-                        self._emit_event("tool_call", {
-                            "agent": self.name,
-                            **result.to_dict(),
-                        })
-                        conversation.append(ToolMessage(
-                            content=json.dumps(result.data, ensure_ascii=False, default=str),
-                            tool_call_id=tc_id,
-                        ))
-                    except Exception as exc:
-                        logger.error("%s | tool error: %s", self.name, exc)
-                        failed = ToolResult(
-                            tool_name=tool_name,
-                            success=False,
-                            error=str(exc),
-                        )
-                        tool_calls_record.append(failed.to_dict())
-                        self._emit_event("tool_call", {
-                            "agent": self.name,
-                            **failed.to_dict(),
-                        })
-                        conversation.append(ToolMessage(
-                            content=f"Tool execution error: {exc}",
-                            tool_call_id=tc_id,
-                        ))
-                else:
-                    conversation.append(ToolMessage(
-                        content=f"Tool '{tool_name}' not available. Allowed: {', '.join(self.allowed_tools)}",
-                        tool_call_id=tc_id,
-                    ))
-
-            # ── Nudge: exploration may continue, or the model can finish ──
-            conversation.append(HumanMessage(
-                content=(
-                    "工具执行结果已返回（见上方 ToolMessage）。"
-                    "如果还需要更多信息才能完成任务，请在下一轮继续调用工具深入探索"
-                    "（例如深入子目录、读取关键文件、搜索代码）；"
-                    "如果信息已经足够，请直接输出最终结论，不要调用任何工具。"
-                )
-            ))
-
-        # ── Max rounds reached: one final text-only call to wrap up ──
-        logger.warning(
-            "%s | max rounds (%d) reached — finalizing with a text-only call",
-            self.name, max_rounds,
-        )
-        conversation.append(HumanMessage(
-            content=(
-                "已达到最大工具调用轮数。请基于已有的全部信息，用纯文本给出最终回答，"
-                "不要使用 <invoke> <parameter> 等 XML 标签。"
-            )
-        ))
-        try:
-            final_response = await _invoke_with_retry(
-                lambda: model.ainvoke(conversation)
-            )
-        except Exception as exc:
-            logger.error("%s | final text-only call failed: %s", self.name, exc)
-            return (
-                f"[{self.name}] Reached max rounds ({max_rounds}). Task may be too complex.",
-                tool_calls_record,
-            )
-
-        content = self._extract_text(final_response)
-        logger.info("%s | done (max rounds wrap-up)", self.name)
-        return content, tool_calls_record
-
-    async def _execute_tool_with_approval(
-        self, tool_name: str, tool_args: dict[str, Any]
-    ) -> ToolResult:
-        """Execute a tool, routing gated tools through the approval gate.
-
-        Used by the rule-based fallbacks (no LLM configured) so that risky
-        tools (write_patch / run_tests) still respect the approval boundary
-        instead of silently executing.
-        """
-        tool = self._registry.get(tool_name)
-        try:
-            gated = needs_approval(tool_name, self.auto_approve_risk)
-        except ValueError:
-            gated = False
-        if gated:
-            risk = get_tool_risk(tool_name)
-            gate = self.approval_gate or AutoApproveGate()
-            self.approval_gate = gate
-            decision = await gate.request(tool_name, tool_args, self.name, risk)
-            if not decision.approved:
-                return ToolResult(
-                    tool_name=tool_name,
-                    success=False,
-                    error=f"Approval denied: {decision.reason}",
-                    risk_level=risk,
-                )
-        return await tool.run(**tool_args)
+        if budget.remaining <= budget.reserve:
+            return ""
+        conversation.append(HumanMessage(content="请根据已执行的工具结果给出文字结论。"))
+        return self._extract_text(await invoke(model))
 
     @staticmethod
     def _extract_text(response: Any) -> str:
         """Extract text content from an LLM response, strip XML tool-call artifacts."""
         import re
         content = response.content if hasattr(response, "content") else str(response)
-        if isinstance(content, list):
-            content = "".join(
-                c.get("text", "") if isinstance(c, dict) else str(c)
-                for c in content
-            )
-        text = content or ""
+        text = text_content(content)
         # Strip <invoke>...</invoke> and <parameter>...</parameter> XML blocks
         text = re.sub(r'<invoke[^>]*>.*?</invoke>', '', text, flags=re.DOTALL)
         text = re.sub(r'<parameter[^>]*>.*?</parameter>', '', text, flags=re.DOTALL)
@@ -371,33 +226,37 @@ class BaseSubAgent:
     # ── Main entry point ─────────────────────────────────────
 
     async def run(self, task_context: str) -> SubAgentResult:
-        """Execute the sub-agent's task via LLM and return a structured result.
-
-        Falls back to _fallback_run() if the LLM call fails entirely.
-        """
-        import time
-
-        start = time.perf_counter()
-        logger.info("SUB-AGENT | %s starting (tools=%s)", self.name, self.allowed_tools)
-
+        """Only deliberately unconfigured models use the deterministic workflow."""
+        started = time.perf_counter()
+        self._records = []
+        degraded = False
+        error = None
         try:
-            output, tool_calls = await self._llm_call(task_context)
-            success = True
+            try:
+                output = await self._llm_call(task_context)
+            except ModelNotConfigured:
+                degraded = True
+                output = await self._rule_based_run(task_context)
         except Exception as exc:
-            logger.exception("%s | LLM call failed, using fallback: %s", self.name, exc)
-            output = self._fallback_run(task_context)
-            tool_calls = []
-            success = False
+            logger.warning("%s interrupted (%s)", self.name, type(exc).__name__)
+            error = invocation_error(exc)
+            output = f"[{self.name}] 执行中断，已保留 {len(self._records)} 条工具记录。{error}"
 
-        duration = (time.perf_counter() - start) * 1000
-
+        for record in self._records:
+            if record["success"]:
+                continue
+            reason = record.get("error") or ""
+            if (record["tool"] == "write_patch" or reason.startswith("Approval denied")
+                    or (degraded and record["tool"] == "list_files")):
+                error = error or reason or f"{record['tool']} failed"
         return SubAgentResult(
-            agent_name=self.name,
-            success=success,
-            output=output,
-            tool_calls=tool_calls,
-            duration_ms=duration,
+            agent_name=self.name, success=error is None, output=output,
+            tool_calls=self._records, error=error, degraded=degraded,
+            duration_ms=(time.perf_counter() - started) * 1000,
         )
+
+    async def _rule_based_run(self, task_context: str) -> str:
+        return self._fallback_run(task_context)
 
     def _fallback_run(self, task_context: str) -> str:
         """Deterministic fallback — used if LLM is unavailable.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import logging
 import re
 from typing import Any
@@ -10,7 +11,8 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 from app.agents.prompts import REFLECTOR_SYSTEM_PROMPT
-from app.models.provider import get_model
+from app.models.options import text_content
+from app.models.provider import ModelNotConfigured, get_model, invocation_error
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,10 @@ async def reflector_node(state: dict[str, Any]) -> dict[str, Any]:
     consecutive_failures: int = state.get("_consecutive_failures", 0)
 
     # ── Safety: hard limits before even calling the LLM ───────
+    if (state.get("error") or "").startswith("Approval denied"):
+        state["next_action"] = "finish"
+        return state
+
     if iteration >= state.get("max_iterations", 15):
         logger.warning("REFLECTOR | max iterations reached, forcing finish")
         state["next_action"] = "finish"
@@ -136,13 +142,9 @@ async def reflector_node(state: dict[str, Any]) -> dict[str, Any]:
         if cached_response:
             content = cached_response
         else:
-            import asyncio as _asyncio
-            try:
-                result = await _asyncio.wait_for(model.ainvoke(prompt), timeout=90)
-            except _asyncio.TimeoutError:
-                logger.warning("REFLECTOR | LLM call timed out, using rule-based fallback")
-                raise
-            content = result.content if hasattr(result, "content") else str(result)
+            async with asyncio.timeout(90):
+                result = await model.ainvoke(prompt)
+            content = text_content(result.content) if hasattr(result, "content") else str(result)
             try:
                 await cache_set("reflector", prompt, content)
             except Exception:
@@ -157,12 +159,16 @@ async def reflector_node(state: dict[str, Any]) -> dict[str, Any]:
             logger.info("REFLECTOR | decision=%s reason=%s", action, reason)
             if action in ("continue", "replan", "finish"):
                 next_action = action
+            else:
+                raise ValueError("模型返回了无效的下一步操作")
         else:
-            next_action = _rule_based_reflection(state)
-
-    except Exception as exc:
-        logger.warning("LLM reflector failed, using rule-based fallback: %s", exc)
+            raise ValueError("模型未返回有效的下一步操作")
+    except ModelNotConfigured:
+        state["degraded"] = True
         next_action = _rule_based_reflection(state)
+    except Exception as exc:
+        state["error"] = state.get("error") or invocation_error(exc)
+        next_action = "finish"
 
     # ── Update safety counters ────────────────────────────────
     if next_action == "replan":

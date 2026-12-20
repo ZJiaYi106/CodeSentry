@@ -16,8 +16,9 @@ from app.tools.write_patch import WritePatchTool
 class ToolRegistry:
     """Manages tool instances and provides lookup by name."""
 
-    def __init__(self, workspace_root: str):
+    def __init__(self, workspace_root: str, candidates: dict[str, str] | None = None):
         self.workspace_root = workspace_root
+        self.candidates = {} if candidates is None else candidates
         self._tools: dict[str, BaseTool] = {}
         self._register_defaults()
 
@@ -31,7 +32,7 @@ class ToolRegistry:
             RunTestsTool,
             GitDiffTool,
         ]:
-            tool = cls(workspace_root=self.workspace_root)
+            tool = cls(workspace_root=self.workspace_root, candidates=self.candidates)
             self._tools[tool.name] = tool
 
     def get(self, name: str) -> BaseTool:
